@@ -412,7 +412,12 @@ node scripts/gw.js tokens 7d --provider relay --table   # 只查看 relay 站点
 
 ### 原生 Codex 接入
 
+Codex 使用 HTTP Responses 时，配置 API 前缀到网关的 `/v1`，协议选 `wire_api = "responses"`，关闭 WebSocket（`supports_websockets = false`）。GPT 别名应映射到支持 Responses 的 `openai` 提供商。
+
 网关提供 `POST /v1/responses` 入口，并按客户端与 provider 分流：
+
+- 原生路径额外支持 `POST /v1/responses/compact` 和 `POST /v1/responses/input_tokens`，需提供 model 且上游支持对应操作。非原生路径不模拟这两种结果。查询参数保留重复项、顺序与原始编码，剔除 key、api_key、api-key、access_token、authorization。
+- 请求体接受 UTF-8 JSON 和单层 gzip、deflate、br、zstd（需运行时支持），压缩前后各限 64 MiB。解压后向上游发送未压缩的 JSON。原生 SSE 转发 `[DONE]` 后立即收尾；收到 Responses 终止事件后最多再等 1 秒接收分块尾帧，避免上游迟迟不关闭连接而占用并发。
 
 - **Codex + `apiType: "openai"`**：直接请求该 provider 的 `baseUrl + /responses`，不经过 Anthropic 或 Chat Completions 转换。`baseUrl` 应是上游 API 前缀，例如 `https://example.com/v1`。上游必须支持 Responses API；不支持时原样返回上游错误，不自动降级。
 - 非 Gemini 直通请求体只按路由替换顶层 `model`。`input`、`instructions`、tools、reasoning、未知字段和 `previous_response_id` 均保留，后者由上游处理。模型无需映射时直接使用原始 JSON；映射时也只替换 model 字符串。

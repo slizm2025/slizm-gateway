@@ -35,7 +35,8 @@ OOMScoreAdjust=-500
 OOMPolicy=continue
 
 # 默认由 journald 接管日志（用 `sudo journalctl -u slizm-gateway -f` 查看）。
-# 如需在远程 SSH 转发的管理台「请求日志」页实时查看日志，可改用下方两行（需 systemd >= 240 且先 mkdir -p logs）：
+# 管理台启用 GATEWAY_ADMIN_LOG_SOURCE=journald 后会直接读取当前 unit，无需复制文件日志。
+# 仍支持文件日志部署；使用下方两行时必须让管理台保持默认的 file 模式。
 # StandardOutput=append:/opt/slizm-gateway/logs/gateway.out.log
 # StandardError=append:/opt/slizm-gateway/logs/gateway.err.log
 StandardOutput=journal

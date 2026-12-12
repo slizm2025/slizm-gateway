@@ -1,21 +1,27 @@
 // The request was already JSON-validated. Locate top-level string tokens without
 // reserializing other values (notably integers beyond JavaScript's precision).
 export function replaceResponseModel(rawBody, targetModel) {
-  const tokens = /"(?:\\[\s\S]|[^"\\])*"|[{}\[\]:,]/g;
+  const replacement = JSON.stringify(targetModel);
   let depth = 0;
   let keyExpected = false;
   let modelValue = false;
   let cursor = 0;
   const parts = [];
-  for (const match of rawBody.matchAll(tokens)) {
-    const token = match[0];
-    if (depth === 1 && token.startsWith('"')) {
+  for (let i = 0; i < rawBody.length; i++) {
+    const token = rawBody[i];
+    if (token === '"') {
+      const start = i;
+      // Skip escaped characters without building a regex stack for large images.
+      while (++i < rawBody.length && rawBody[i] !== '"') {
+        if (rawBody[i] === '\\') i++;
+      }
+      if (depth !== 1) continue;
       if (keyExpected) {
-        modelValue = JSON.parse(token) === 'model';
+        modelValue = JSON.parse(rawBody.slice(start, i + 1)) === 'model';
         keyExpected = false;
       } else if (modelValue) {
-        parts.push(rawBody.slice(cursor, match.index), JSON.stringify(targetModel));
-        cursor = match.index + token.length;
+        parts.push(rawBody.slice(cursor, start), replacement);
+        cursor = i + 1;
         modelValue = false;
       }
     } else if (token === '{' || token === '[') {

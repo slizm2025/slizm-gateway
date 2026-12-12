@@ -14,7 +14,38 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { calculateCostUsd, normalizePricing } from '../src/pricing.js';
-import { ledgerFile } from '../src/usage.js';
+import { beginUsage, finishUsage, ledgerFile } from '../src/usage.js';
+import { anthropicUsageFromOpenAI } from '../src/providers/openai.js';
+
+test('GPT Standard switches the whole request above 272000 input tokens', (t) => {
+  const previous = process.env.GATEWAY_USAGE_DIR;
+  process.env.GATEWAY_USAGE_DIR = 'off';
+  t.after(() => {
+    if (previous === undefined) delete process.env.GATEWAY_USAGE_DIR;
+    else process.env.GATEWAY_USAGE_DIR = previous;
+  });
+  const model = 'gpt-6.3-astra';
+  const base = { input: 8, cacheRead: 0.4, cacheWrite: 10, output: 40 };
+  const pricing = normalizePricing({ [model]: base, 'gpt-5.4-mini': base, other: base });
+  function bill(total) {
+    const entry = beginUsage({ requestId: String(total), provider: 'demo', route: 'alias', model,
+      pricing, priceMultiplier: { input: 0.5, output: 2 } });
+    const usage = anthropicUsageFromOpenAI({ input_tokens: total, output_tokens: 1000,
+      input_tokens_details: { cached_tokens: 270000, cache_write_tokens: 2 } });
+    return finishUsage(entry, { status: 200, usage });
+  }
+  const short = bill(272000);
+  assert.deepEqual(short.unitPrice, base);
+  assert.equal(short.baseCostUsd, (1998 * 8 + 270000 * 0.4 + 20 + 40000) / 1e6);
+  const long = bill(272001);
+  assert.deepEqual(long.unitPrice, { input: 16, cacheRead: 0.8, cacheWrite: 20, output: 60 });
+  assert.equal(long.baseCostUsd, (1999 * 16 + 216000 + 40 + 60000) / 1e6);
+  assert.equal(long.costUsd, (1999 * 8 + 216000 + 40 + 120000) / 1e6);
+  assert.equal(calculateCostUsd(long, pricing, model), long.baseCostUsd);
+  for (const name of ['other', 'gpt-5.4-mini']) assert.equal(calculateCostUsd({ input: 1e6 }, pricing, name), 8);
+  assert.equal(calculateCostUsd({ input: 1e6 }, pricing, 'unknown'), null);
+  assert.equal(calculateCostUsd({ input: 1 }, pricing, model), 8 / 1e6);
+});
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CLIENT_TOKEN = 'test-pricing-token';
@@ -586,10 +617,18 @@ test('端到端：OpenAI 兼容与 native Responses 显式 cache_write_tokens �
     }),
   });
   assert.equal(resResponsesNoWrite.status, 200);
+  await resResponsesNoWrite.arrayBuffer();
 
-  // 校验账本落盘记录
-  const ledgerContent = await readFile(ledgerFile(ledgerDir), 'utf8');
-  const records = ledgerContent.trim().split('\n').map((line) => JSON.parse(line));
+  // The HTTP response can reach the client before the request's ledger write.
+  const deadline = performance.now() + 2000;
+  let lines;
+  do {
+    const ledgerContent = await readFile(ledgerFile(ledgerDir), 'utf8');
+    lines = ledgerContent.trim().split('\n');
+    if (lines.length >= 4) break;
+    await wait(25);
+  } while (performance.now() < deadline);
+  const records = lines.map((line) => JSON.parse(line));
   assert.equal(records.length, 4);
 
   const [recCompatWrite, recRespWrite, recCompatNoWrite, recRespNoWrite] = records;

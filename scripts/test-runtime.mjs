@@ -158,6 +158,7 @@ test('messagesTransport defaults to auto, keeps explicit values and gates respon
   assert.equal(load({ apiType: 'anthropic' }).messagesTransport, 'auto');
   assert.equal(load({ apiType: 'openai' }).messagesTransport, 'auto');
   assert.equal(load({ apiType: 'gemini' }).messagesTransport, 'auto');
+  assert.equal(load({ apiType: 'gemini-native' }).messagesTransport, 'auto');
 
   // 显式 chat-completions 原样保留
   assert.equal(load({ messagesTransport: 'chat-completions' }).messagesTransport, 'chat-completions');
@@ -168,6 +169,7 @@ test('messagesTransport defaults to auto, keeps explicit values and gates respon
   assert.throws(() => load({ messagesTransport: 'responses' }), /openai/);
   assert.throws(() => load({ apiType: 'anthropic', messagesTransport: 'responses' }), /openai/);
   assert.throws(() => load({ apiType: 'gemini', messagesTransport: 'responses' }), /openai/);
+  assert.throws(() => load({ apiType: 'gemini-native', messagesTransport: 'responses' }), /openai/);
 
   // 三值之外一律拒绝
   assert.throws(() => load({ messagesTransport: 'bogus' }), /messagesTransport/);

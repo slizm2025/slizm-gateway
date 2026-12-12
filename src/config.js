@@ -132,7 +132,7 @@ export function loadConfig(opts = {}) {
     providers.set(p.name, {
       messagesTransport,
       name: p.name,
-      apiType: enumValue(p.apiType, 'anthropic', ['anthropic', 'openai', 'gemini'], `${p.name}.apiType`),
+      apiType: enumValue(p.apiType, 'anthropic', ['anthropic', 'openai', 'gemini', 'gemini-native'], `${p.name}.apiType`),
       clientProfile: enumValue(p.clientProfile, 'auto', ['auto', 'claude', 'codex'], `${p.name}.clientProfile`),
       baseUrl: urlValue(p.baseUrl, `${p.name}.baseUrl`),
       apiKey: resolveSecret(p.apiKey, { optional: p.requireKey === false, label: p.name }),
@@ -142,6 +142,8 @@ export function loadConfig(opts = {}) {
       proxy: proxy ? urlValue(proxy, `${p.name}.proxy`, true) : undefined,
       keepAlive: p.keepAlive === true,
       forceStreamAccept: p.forceStreamAccept === true,
+      responsesOverloadRetry: p.responsesOverloadRetry === true,
+      responsesCapacityProbeRetry: p.responsesCapacityProbeRetry === true,
       maxConcurrency: integer(p.maxConcurrency, 3, `${p.name}.maxConcurrency`, 1000),
       maxAttempts: integer(p.maxAttempts, 4, `${p.name}.maxAttempts`, 20),
       priceMultipliers: normalizeMultipliers(p.priceMultipliers, `${p.name}.priceMultipliers`),

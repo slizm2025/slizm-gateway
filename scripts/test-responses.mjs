@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -8,6 +9,8 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { responsesToAnthropic, anthropicToResponses, anthropicToResponsesStream } from '../src/providers/responses.js';
+import { detectClient } from '../src/providers/client-headers.js';
+import { probeResponsesOverload } from '../src/responses-overload.js';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CLIENT_TOKEN = 'responses-client';
@@ -64,6 +67,14 @@ function openAiStream(res) {
 }
 function sseEvents(text) {
   return [...text.matchAll(/^event: ([^\r\n]+)\r?\ndata: (.+)$/gm)].map((match) => ({ event: match[1], data: JSON.parse(match[2]) }));
+}
+function responseFromChunks(chunks) {
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  }), { headers: { 'content-type': 'text/event-stream' } });
 }
 
 test('Responses request conversion preserves developer, tools and tool results', () => {
@@ -142,7 +153,7 @@ test('Messages route uses configured Responses transport and converts back to An
     providers: [{ name: 'openai', apiType: 'openai', baseUrl, apiKey: OPENAI_KEY, messagesTransport: 'responses', models: {} }],
     routes: { 'claude-route': { provider: 'openai', model: 'real-responses-model' } },
   }));
-  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off', GATEWAY_REQUIRE_STRONG_TOKEN: '0' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let logs = '';
   gateway.stdout.on('data', (chunk) => { logs += chunk; });
   gateway.stderr.on('data', (chunk) => { logs += chunk; });
@@ -195,7 +206,7 @@ test('Responses compatibility remains for unknown OpenAI clients and Codex Anthr
       'claude-test': { provider: 'anthropic', model: 'claude-test' },
     },
   }));
-  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off', GATEWAY_REQUIRE_STRONG_TOKEN: '0' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let logs = '';
   gateway.stdout.on('data', (chunk) => { logs += chunk; });
   gateway.stderr.on('data', (chunk) => { logs += chunk; });
@@ -286,6 +297,23 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
   const upstream = http.createServer((req, res) => {
     readBody(req).then(({ raw, body }) => {
       seen.push({ path: req.url, headers: req.headers, raw, body });
+      if (req.url.includes('?include=')) {
+        res.setHeader('x-codex-turn-state', 'upstream-turn');
+        if (req.url.startsWith('/v1/responses/input_tokens?')) return json(res, { object: 'response.input_tokens', input_tokens: 123 });
+        if (req.url.startsWith('/v1/responses?')) return json(res, responseJson);
+        return json(res, { object: 'response.compaction', output: [{ type: 'compaction', encrypted_content: 'opaque' }] });
+      }
+      if (body.metadata?.held_open) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(responseSse);
+        if (body.metadata.held_open === 'done') res.write('data: [DONE]\n\n');
+        return;
+      }
+      if (body.metadata?.trailer_fixture) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(responseSse);
+        return setTimeout(() => res.end(': tail\r\ndata: [DONE]\r\n\r\n'), 60);
+      }
       if (req.url !== '/v1/responses') {
         res.writeHead(404, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ error: 'expected direct /v1/responses' }));
@@ -346,12 +374,12 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
   const config = join(dir, 'providers.json');
   await writeFile(config, JSON.stringify({
     clientToken: CLIENT_TOKEN,
-    providers: [{ name: 'openai', apiType: 'openai', baseUrl: baseUrl + '/v1', apiKey: OPENAI_KEY, models: {} }],
+    providers: [{ name: 'openai', apiType: 'openai', baseUrl: baseUrl + '/v1', apiKey: OPENAI_KEY, models: {}, maxConcurrency: 1 }],
     routes: { 'codex-openai': { provider: 'openai', model: 'gpt-6-sol' }, 'gpt-6-sol': 'openai', 'codex-gemini': { provider: 'openai', model: 'gemini-test' } },
   }));
   const gateway = spawn(process.execPath, ['src/server.js'], {
     cwd: ROOT,
-    env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off' },
+    env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off', GATEWAY_REQUIRE_STRONG_TOKEN: '0' },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -512,6 +540,67 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
   }
   assert.equal(stats.totals.outputTpsSamples, outputSamples.length);
 
+  await t.test('native Responses forwards query order, compact, token counts and encoded JSON without conversion', async () => {
+    assert.equal(detectClient({ 'user-agent': 'codex_cli_rs/1.0' }), 'codex');
+    const raw = '{ "model":"codex-openai", "input":[{"type":"compaction","encrypted_content":"opaque+/="}], "n":9007199254740993, "value":1.20e+09, "metadata":{"model":"中文"} }';
+    const suffix = '?include=a%20b&include=c%2Bd&flag';
+    for (const [path, encoding, encode] of [
+      ['', 'identity', Buffer.from], ['', 'deflate', zlib.deflateSync], ['/compact', 'gzip', zlib.gzipSync], ['/input_tokens', 'br', zlib.brotliCompressSync],
+      ...(zlib.zstdCompressSync ? [['', 'zstd', zlib.zstdCompressSync]] : []),
+    ]) {
+      const result = await fetch(base + '/v1/responses' + path + suffix + '&%6Bey=' + CLIENT_TOKEN + '&key=unused', {
+        method: 'POST', body: encode(raw), headers: {
+          'user-agent': 'codex_cli_rs/1.0', 'content-type': 'application/json', 'content-encoding': encoding,
+          'x-codex-turn-state': 'turn-state', 'openai-beta': 'test',
+        },
+      });
+      const wire = await result.text();
+      assert.equal(result.status, 200, wire);
+      if (path === '/input_tokens') {
+        assert.equal(wire, '{"object":"response.input_tokens","input_tokens":123}');
+        const ledger = await fetch(base + '/v1/usage', { headers: { authorization: 'Bearer ' + CLIENT_TOKEN } }).then(r => r.json());
+        assert.equal(ledger.recent.at(-1).usageSource, 'none');
+        assert.equal(ledger.recent.at(-1).inputTokens, 0);
+      } else if (path === '/compact') {
+        assert.equal(wire, '{"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"opaque"}]}');
+      } else assert.equal(wire, JSON.stringify(responseJson));
+      const request = seen.at(-1);
+      assert.equal(request.path, '/v1/responses' + path + suffix);
+      assert.equal(request.raw, raw.replace('"codex-openai"', '"gpt-6-sol"'));
+      assert.equal(request.headers['content-encoding'], undefined);
+      assert.equal(request.headers.authorization, 'Bearer ' + OPENAI_KEY);
+      assert.equal(request.headers['x-codex-turn-state'], 'turn-state');
+      assert.equal(request.headers['openai-beta'], 'test');
+      assert.equal(result.headers.get('x-codex-turn-state'), 'upstream-turn');
+    }
+  });
+
+  await t.test('held-open terminal streams release the only slot without client cancellation', async () => {
+    for (const held_open of ['completed', 'done']) {
+      const signal = AbortSignal.timeout(4000);
+      const first = await send({ model: 'codex-openai', stream: true, metadata: { held_open } }, signal);
+      const [wire, next] = await Promise.all([first.text(), send(originalBody, signal).then(r => r.json())]);
+      assert.equal(wire, responseSse + (held_open === 'done' ? 'data: [DONE]\n\n' : ''));
+      assert.deepEqual(next, responseJson);
+    }
+  });
+
+  await t.test('a split terminal trailer survives the native SSE relay', async () => {
+    const result = await send({ ...streamBody, metadata: { trailer_fixture: true } });
+    assert.equal(await result.text(), responseSse + ': tail\r\ndata: [DONE]\r\n\r\n');
+  });
+
+  await t.test('unreadable payloads never reach the provider', async () => {
+    const count = seen.length;
+    for (const [encoding, payload, status] of [['unsupported', '{}', 415], ['gzip', 'broken', 400],
+      ['identity', Buffer.concat([Buffer.from('{"model":"codex-openai","input":"'), Buffer.of(255), Buffer.from('"}')]), 400]]) {
+      const result = await fetch(base + '/v1/responses', { method: 'POST', body: payload,
+        headers: { authorization: 'Bearer ' + CLIENT_TOKEN, 'content-encoding': encoding } });
+      assert.equal(result.status, status, await result.text());
+    }
+    assert.equal(seen.length, count);
+  });
+
   await t.test('forwards SSE headers before the first body chunk', async () => {
     const start = logs.length;
     const pending = send({ model: 'codex-openai', stream: true, metadata: { headers_fixture: true } });
@@ -546,6 +635,273 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
     assert.equal(await result.text(), responseSse);
     assert.match(await waitForLog(() => logs, start, /[←✗] responses codex-openai/), /← responses/);
   });
+});
+
+test('Responses overload probe keeps an explicit window and defaults to 15s', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const encoder = new TextEncoder();
+  let controller;
+  const upstream = new Response(new ReadableStream({ start(c) { controller = c; } }), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+  const pending = probeResponsesOverload(upstream, 40_000);
+  const advance = async (ms) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await advance(26_000);
+  const errorFrame = 'event: error\ndata: {"error":{"code":"server_is_overloaded","headers":{"retry-after":"1"}},"sequence_number":3}\n\n';
+  controller.enqueue(encoder.encode(errorFrame));
+  controller.close();
+  const retry = await pending;
+  assert.equal(retry.retry?.delayMs, 1250);
+  assert.equal(await retry.res.text(), errorFrame);
+
+  const slowHealthy = new Response(new ReadableStream({ start(c) { controller = c; } }), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+  let settled = false;
+  const slowProbe = probeResponsesOverload(slowHealthy).then((result) => {
+    settled = true;
+    return result;
+  });
+  const prelude = 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_slow"}}\n\n';
+  await advance(10_000);
+  controller.enqueue(encoder.encode(prelude));
+  await advance(4_999);
+  assert.equal(settled, false, 'healthy prelude is still being probed before the deadline');
+  await advance(1);
+  assert.equal(settled, true, 'probe returns headers and buffered prelude without waiting for output');
+  const passThrough = await slowProbe;
+  assert.equal(passThrough.retry, undefined);
+  assert.equal(passThrough.res.headers.get('content-type'), 'text/event-stream');
+  const reader = passThrough.res.body.getReader();
+  assert.deepEqual(await reader.read(), { value: encoder.encode(prelude), done: false });
+  const completedFrame = 'data: {"type":"response.completed"}\n\n';
+  controller.enqueue(encoder.encode(completedFrame));
+  controller.close();
+  assert.deepEqual(await reader.read(), { value: encoder.encode(completedFrame), done: false });
+  assert.equal((await reader.read()).done, true);
+});
+
+test('Responses overload probe preserves exact retry advice and wire bytes across the byte cap', async () => {
+  const prelude = Buffer.from('data: {"type":"response.created"}\r\n\r\n');
+  const capacity = Buffer.from('event: error\r\ndata: {"error":{"code":"server_is_overloaded","headers":{"retry-after":"343","retry-after-ms":"343000"}}}\r\n\r\n');
+  const output = Buffer.from('data: {"type":"response.output_text.delta","delta":"ok"}\r\n\r\n');
+  const tail = Buffer.concat([Buffer.from(':'), Buffer.alloc(2 * 1024 * 1024, 0xff), Buffer.from('\r\n\r\n')]);
+  for (const [label, prefix, suffix, delayMs] of [
+    ['error before cap', Buffer.concat([prelude, capacity]), tail, 343_250],
+    ['ordinary stream', Buffer.concat([prelude, output]), tail, undefined],
+    ['error beyond cap', Buffer.concat([prelude, tail]), capacity, undefined],
+  ]) {
+    const wire = Buffer.concat([prefix, suffix]);
+    const boundary = label === 'error beyond cap' ? prelude.length : prefix.length - 1;
+    for (const chunks of [[wire], [wire.subarray(0, boundary), wire.subarray(boundary, prefix.length), suffix]]) {
+      const result = await probeResponsesOverload(responseFromChunks(chunks));
+      assert.equal(result.retry?.delayMs, delayMs, `${label}, ${chunks.length} chunk(s)`);
+      assert.ok(Buffer.from(await result.res.arrayBuffer()).equals(wire), `${label}: original bytes preserved`);
+    }
+  }
+});
+
+test('Responses keeps short retries and defaults to long-advice passthrough; capacity probes are opt-in', async (t) => {
+  const attempts = new Map();
+  const frame = (payload) => `event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`;
+  const created = frame({ type: 'response.created', response: { id: 'resp_first', status: 'in_progress', output: [] } });
+  const progress = frame({ type: 'response.in_progress', response: { id: 'resp_first', status: 'in_progress', output: [] } });
+  const delta = frame({ type: 'response.output_text.delta', delta: 'Already started' });
+  const completed = frame({ type: 'response.completed', response: { id: 'resp_second', status: 'completed' } });
+  const error = (headers = {}, code = 'server_is_overloaded') => ({ code, message: 'Overloaded', headers });
+  const failure = (headers, code) => frame({ type: 'error', error: error(headers, code) });
+  const cpaFailure = (headers, fields = {}) => `event: error\ndata: ${JSON.stringify({ error: error(headers), sequence_number: 3, ...fields })}\n\n`;
+  const advised = { 'retry-after-ms': '120' };
+  const cpaAdvised = { 'retry-after': '1', ...advised };
+  const cpaLong = { 'retry-after': '343', 'retry-after-ms': '343000' };
+  const bigEcho = 'x'.repeat(300 * 1024);
+  const largeCreated = frame({ type: 'response.created', response: { id: 'resp_big', status: 'in_progress', output: [], echo: bigEcho } });
+  const metadata = frame({ type: 'response.metadata', response: { id: 'resp_meta' } });
+  const longFailures = new Map([
+    ['cpa-long', created + cpaFailure(cpaLong)],
+    ['long', created + failure({ 'retry-after': '359', 'retry-after-ms': '359000' })],
+    ['capacity-echo', largeCreated + cpaFailure(cpaLong)],
+    ['capacity-metadata', created + progress + metadata + cpaFailure(cpaLong)],
+  ]);
+  const burstFailure = longFailures.get('cpa-long');
+  const authUnavailable = JSON.stringify({ error: { code: 'auth_unavailable', message: 'Upstream authentication temporarily unavailable' } });
+  const usage = { input_tokens: 100 };
+  const billedProgress = frame({ type: 'response.in_progress', response: { output: [] }, usage });
+  const outputWithError = frame({ type: 'response.output_text.delta', delta: 'Already started', error: error(advised) });
+  const billable = frame({ type: 'response.failed', response: { error: error(advised), usage: { input_tokens: 100 } } });
+  const upstream = http.createServer(async (req, res) => {
+    const { body } = await readBody(req);
+    const times = attempts.get(body.input) ?? [];
+    times.push(performance.now());
+    attempts.set(body.input, times);
+    if (body.input === 'capacity-http' && times.length > 1) {
+      res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '58' });
+      return res.end(authUnavailable);
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...(body.input === 'http-opt-out' ? { 'x-should-retry': 'false' } : {}) });
+    if (body.input.startsWith('burst-')) return res.end(times.length === 1 ? burstFailure : completed);
+    const longFailure = longFailures.get(body.input.replace(/^opted-in-/, ''));
+    if (longFailure) return res.end(times.length === 1 ? longFailure : completed);
+    switch (body.input) {
+      case 'success': {
+        if (times.length > 1) return res.end(completed);
+        const event = frame({ type: 'response.failed', response: { error: error(advised), output: [] } });
+        res.write(created + progress + event.slice(0, 40));
+        return setImmediate(() => res.end(event.slice(40)));
+      }
+      case 'late': return res.end(created + delta + failure(advised));
+      case 'usage': return res.end(created + billable);
+      case 'top-level-usage': return res.end(created + cpaFailure(cpaAdvised, { usage }));
+      case 'earlier-usage': return res.end(created + billedProgress + cpaFailure(cpaAdvised));
+      case 'output-with-error': return res.end(created + outputWithError + completed);
+      case 'cpa-shape': {
+        if (times.length > 1) return res.end(completed);
+        return res.end(created + cpaFailure(cpaAdvised));
+      }
+      case 'capacity-http':
+      case 'capacity-flag-only': return res.end(burstFailure);
+      case 'cancel': return res.end(created + failure({ 'retry-after': '1' }));
+      case 'no-advice': return res.end(created + failure());
+      case 'other-error': return res.end(created + failure(advised, 'insufficient_quota'));
+      case 'opt-out': return res.end(created + failure({ ...advised, 'x-should-retry': 'false' }));
+      default: return res.end(created + failure(advised));
+    }
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const dir = await mkdtemp(join(tmpdir(), 'gateway-responses-overload-'));
+  const config = join(dir, 'providers.json');
+  const provider = { apiType: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: OPENAI_KEY };
+  const capacityProvider = { ...provider, responsesOverloadRetry: true, responsesCapacityProbeRetry: true, maxAttempts: 3 };
+  await writeFile(config, JSON.stringify({
+    clientToken: CLIENT_TOKEN,
+    providers: [
+      { ...provider, name: 'default', responsesOverloadRetry: true, maxAttempts: 2 },
+      { ...capacityProvider, name: 'capacity', maxConcurrency: 6 },
+      { ...capacityProvider, name: 'capacity-secondary' },
+      { ...provider, name: 'capacity-flag-only', responsesCapacityProbeRetry: true, maxAttempts: 2 },
+    ],
+    routes: {
+      sol: 'default',
+      ...Object.fromEntries([...longFailures.keys()].map((input) => [`opted-in-${input}`, 'capacity'])),
+      'capacity-http': { provider: 'capacity-secondary', model: 'opted-in-cpa-long' },
+      'capacity-flag-only': 'capacity-flag-only',
+      'burst': 'capacity',
+      'burst-alias': { provider: 'capacity', model: 'burst' },
+    },
+  }));
+  const gateway = spawn(process.execPath, ['src/server.js'], {
+    cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_PORT: '0', GATEWAY_HOST: '127.0.0.1', GATEWAY_USAGE_DIR: 'off', GATEWAY_REQUIRE_STRONG_TOKEN: '0' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let logs = '';
+  for (const stream of [gateway.stdout, gateway.stderr]) stream.on('data', (chunk) => { logs += chunk; });
+  t.after(async () => {
+    if (gateway.exitCode === null && gateway.signalCode === null) {
+      const exited = once(gateway, 'exit');
+      gateway.kill();
+      await exited;
+    }
+    upstream.closeAllConnections();
+    await new Promise((resolve) => upstream.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const ready = await waitForLog(() => logs, 0, /http:\/\/127\.0\.0\.1:\d+/);
+  const base = /http:\/\/127\.0\.0\.1:\d+/.exec(ready)[0];
+  const request = (input, { model = 'sol', signal = AbortSignal.timeout(4000) } = {}) => {
+    return fetch(base + '/v1/responses', { method: 'POST', headers: { ...codexHeaders, authorization: 'Bearer ' + CLIENT_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ model, stream: true, input }), signal });
+  };
+  const send = async (input, options) => {
+    const res = await request(input, options);
+    const text = await res.text();
+    assert.equal(res.status, 200, text);
+    return text;
+  };
+  const assertEarlyProbe = (input) => {
+    const times = attempts.get(input);
+    assert.equal(times?.length, 2, input);
+    const delay = times[1] - times[0];
+    assert.ok(delay >= 1450 && delay < 2800, `${input}: expected ~1.5-2s retry, got ${delay.toFixed(0)}ms`);
+  };
+  assert.equal(await send('success'), completed);
+  assert.equal(attempts.get('success').length, 2);
+  assert.ok(attempts.get('success')[1] - attempts.get('success')[0] >= 360);
+  assert.equal(await send('cpa-shape'), completed);
+  assert.equal(attempts.get('cpa-shape').length, 2);
+  assert.ok(attempts.get('cpa-shape')[1] - attempts.get('cpa-shape')[0] >= 360);
+
+  await t.test('passes long advice through by default', async () => {
+    for (const [input, wire] of longFailures) {
+      assert.equal(await send(input), wire, input);
+      assert.equal(attempts.get(input).length, 1, input);
+    }
+    assert.equal(await send('capacity-flag-only', { model: 'capacity-flag-only' }), burstFailure);
+    assert.equal(attempts.get('capacity-flag-only').length, 1);
+  });
+
+  await t.test('allows an early retry for each opted-in model', async () => {
+    await Promise.all([...longFailures.keys()].map(async (input) => {
+      const key = `opted-in-${input}`;
+      assert.equal(await send(key, { model: key }), completed, key);
+      assertEarlyProbe(key);
+    }));
+  });
+
+  await t.test('one request retries in a burst and cooldown does not block first attempts', async () => {
+    const results = await Promise.all(Array.from({ length: 5 }, async (_, index) => {
+      const input = `burst-${index}`;
+      return { input, wire: await send(input, { model: index % 2 ? 'burst-alias' : 'burst' }) };
+    }));
+    assert.equal(results.filter(({ wire }) => wire === completed).length, 1);
+    for (const { input, wire } of results) {
+      if (wire === completed) assertEarlyProbe(input);
+      else {
+        assert.equal(wire, burstFailure, input);
+        assert.equal(attempts.get(input).length, 1, input);
+      }
+    }
+    assert.equal(await send('burst-later', { model: 'burst' }), burstFailure);
+    assert.equal(attempts.get('burst-later').length, 1);
+  });
+
+  await t.test('a second provider can probe the same model and preserves a subsequent HTTP 503', async () => {
+    const response = await request('capacity-http', { model: 'capacity-http' });
+    const text = await response.text();
+    assert.equal(response.status, 503, text);
+    assert.equal(response.headers.get('retry-after'), '58');
+    assert.equal(text, authUnavailable);
+    assertEarlyProbe('capacity-http');
+  });
+  for (const [input, wire] of [
+    ['late', created + delta + failure(advised)],
+    ['usage', created + billable],
+    ['top-level-usage', created + cpaFailure(cpaAdvised, { usage })],
+    ['earlier-usage', created + billedProgress + cpaFailure(cpaAdvised)],
+    ['output-with-error', created + outputWithError + completed],
+    ['no-advice', created + failure()],
+    ['other-error', created + failure(advised, 'insufficient_quota')],
+    ['opt-out', created + failure({ ...advised, 'x-should-retry': 'false' })],
+    ['http-opt-out', created + failure(advised)],
+    ['exhausted', created + failure(advised)],
+  ]) {
+    assert.equal(await send(input), wire, input);
+    assert.equal(attempts.get(input).length, input === 'exhausted' ? 2 : 1, input);
+  }
+
+  const cancel = new AbortController();
+  const logStart = logs.length;
+  const pending = assert.rejects(send('cancel', { signal: cancel.signal }), { name: 'AbortError' });
+  await waitForLog(() => logs, logStart, /server_is_overloaded/);
+  cancel.abort();
+  await pending;
+  await waitForLog(() => logs, logStart, /499/);
+  await wait(1250);
+  assert.equal(attempts.get('cancel').length, 1);
 });
 
 test('Messages auto transport sends GPT to /responses and non-GPT or explicit chat to /chat/completions', async (t) => {
@@ -587,7 +943,7 @@ test('Messages auto transport sends GPT to /responses and non-GPT or explicit ch
       'claude-nongpt': { provider: 'nongpt-auto', model: 'deepseek-chat' },
     },
   }));
-  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off', GATEWAY_REQUIRE_STRONG_TOKEN: '0' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let logs = '';
   gateway.stdout.on('data', (chunk) => { logs += chunk; });
   gateway.stderr.on('data', (chunk) => { logs += chunk; });
@@ -703,7 +1059,7 @@ test('native Codex Responses merges usage reported before a partial terminal eve
     providers: [{ name: 'openai', apiType: 'openai', baseUrl: baseUrl + '/v1', apiKey: OPENAI_KEY, models: {} }],
     routes: { 'codex-seg': { provider: 'openai', model: 'gpt-6-sol' } },
   }));
-  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const gateway = spawn(process.execPath, ['src/server.js'], { cwd: ROOT, env: { ...process.env, GATEWAY_CONFIG: config, GATEWAY_HOST: '127.0.0.1', GATEWAY_PORT: '0', GATEWAY_USAGE_DIR: 'off', GATEWAY_REQUIRE_STRONG_TOKEN: '0' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let logs = '';
   gateway.stdout.on('data', (chunk) => { logs += chunk; });
   gateway.stderr.on('data', (chunk) => { logs += chunk; });
@@ -731,4 +1087,62 @@ test('native Codex Responses merges usage reported before a partial terminal eve
   assert.equal(row.cacheReadTokens, 80);
   assert.equal(row.upstreamProtocol, 'responses');
   assert.equal(seen.at(-1).body.model, 'gpt-6-sol');
+});
+
+test('Responses parallel function_call items merge into one assistant message with all tool_calls', async () => {
+  const { buildOpenAIBody, toOpenAIMessages } = await import('../src/providers/openai.js');
+  const anthropic = responsesToAnthropic({
+    model: 'deepseek-slizm',
+    instructions: 'be helpful',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'check both files' }] },
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: 'need to read a and b in parallel' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Checking both.' }] },
+      { type: 'function_call', call_id: 'call_a', name: 'read_file', arguments: '{"path":"a.txt"}' },
+      { type: 'function_call', call_id: 'call_b', name: 'read_file', arguments: '{"path":"b.txt"}' },
+      { type: 'function_call_output', call_id: 'call_a', output: 'A' },
+      { type: 'function_call_output', call_id: 'call_b', output: 'B' },
+    ],
+  });
+
+  // Anthropic 中间表示：同一轮的 reasoning + assistant 文本 + 多个 function_call 合并为一条 assistant 消息
+  assert.equal(anthropic.messages[0].role, 'user');
+  assert.equal(anthropic.messages[1].role, 'assistant');
+  assert.deepEqual(
+    anthropic.messages[1].content.map((b) => b.type),
+    ['thinking', 'text', 'tool_use', 'tool_use'],
+  );
+  assert.equal(anthropic.messages[2].role, 'user');
+  assert.equal(anthropic.messages[2].content[0].tool_use_id, 'call_a');
+  assert.equal(anthropic.messages[3].role, 'user');
+  assert.equal(anthropic.messages[3].content[0].tool_use_id, 'call_b');
+
+  // Chat Completions 转换结果：只产生一条带 2 个 tool_calls 的 assistant 消息，紧跟 2 条 tool 消息
+  const oai = buildOpenAIBody(anthropic, 'deepseek-v4.1-flash-1017');
+  assert.deepEqual(
+    oai.messages.map((m) => m.role),
+    ['system', 'user', 'assistant', 'tool', 'tool'],
+  );
+  assert.equal(oai.messages[2].content, 'Checking both.');
+  assert.equal(oai.messages[2].reasoning_content, 'need to read a and b in parallel');
+  assert.deepEqual(
+    oai.messages[2].tool_calls.map((tc) => tc.id),
+    ['call_a', 'call_b'],
+  );
+  assert.equal(oai.messages[3].tool_call_id, 'call_a');
+  assert.equal(oai.messages[4].tool_call_id, 'call_b');
+
+  // 防御兜底：即使直接喂给 toOpenAIMessages 多条连续 assistant tool_use 消息，也会合并为一条 assistant
+  const merged = toOpenAIMessages(undefined, [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: [{ type: 'text', text: 'Working...' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'fn', input: { x: 1 } }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'c2', name: 'fn', input: { x: 2 } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'r1' }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c2', content: 'r2' }] },
+  ], { replayReasoning: true });
+  assert.deepEqual(merged.map((m) => m.role), ['user', 'assistant', 'tool', 'tool']);
+  assert.equal(merged[1].content, 'Working...');
+  assert.equal(merged[1].reasoning_content, '');
+  assert.deepEqual(merged[1].tool_calls.map((tc) => tc.id), ['c1', 'c2']);
 });

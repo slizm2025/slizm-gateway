@@ -115,6 +115,20 @@ export function toOpenAIMessages(system, messages, options = {}) {
       continue;
     }
     if (m.role === 'assistant' && toolCalls.length) {
+      const prev = out.at(-1);
+      // 同一轮 assistant 若被拆成多条连续 assistant 消息（如先文本后 tool_calls，或多个单 tool_use 消息），
+      // 合并为一条带完整 tool_calls 的 assistant 消息；否则 Chat Completions 上游（如 DeepSeek）会因
+      // 前一条带 tool_calls 的 assistant 后紧跟另一条 assistant 而报 insufficient tool messages。
+      if (prev?.role === 'assistant') {
+        const mergedText = [prev.content, textParts.join('\n')].filter((part) => typeof part === 'string' && part.length).join('\n');
+        prev.content = mergedText || null;
+        prev.tool_calls = [...(prev.tool_calls ?? []), ...toolCalls];
+        if (replayReasoning) {
+          const mergedReasoning = [prev.reasoning_content, thinkingParts.join('\n')].filter((part) => typeof part === 'string' && part.length).join('\n');
+          prev.reasoning_content = mergedReasoning;
+        }
+        continue;
+      }
       const message = {
         role: 'assistant',
         content: textParts.join('\n') || null,
@@ -129,7 +143,17 @@ export function toOpenAIMessages(system, messages, options = {}) {
     if (textParts.length || imageParts.length || m.role === 'user') {
       const role = m.role === 'assistant' ? 'assistant' : 'user';
       // assistant 消息在聊天补全里不带图片部件，图片只出现在 user 侧。
-      const message = { role, content: role === 'user' ? userContent(textParts, imageParts) : textParts.join('\n') };
+      const text = textParts.join('\n');
+      if (role === 'assistant' && out.at(-1)?.role === 'assistant' && out.at(-1).tool_calls?.length) {
+        const prev = out.at(-1);
+        const mergedText = [prev.content, text].filter((part) => typeof part === 'string' && part.length).join('\n');
+        prev.content = mergedText || null;
+        if (replayReasoning && thinkingParts.length) {
+          prev.reasoning_content = [prev.reasoning_content, thinkingParts.join('\n')].filter((part) => typeof part === 'string' && part.length).join('\n');
+        }
+        continue;
+      }
+      const message = { role, content: role === 'user' ? userContent(textParts, imageParts) : text };
       if (replayReasoning && role === 'assistant' && thinkingParts.length) {
         message.reasoning_content = thinkingParts.join('\n');
       }
@@ -393,7 +417,12 @@ export function buildResponsesHeaders(provider, incomingHeaders = {}) {
 
 /** Native OpenAI Responses passthrough; preserve the request except routed model. */
 export async function callResponses(provider, body, targetModel, signal, incomingHeaders = {}, options = {}, rawBody) {
-  const url = `${provider.baseUrl}/responses`;
+  // Preserve repeated keys, flags and escaping; never relay client authentication.
+  const query = (options.search || '').slice(1).split('&').filter(part => {
+    const name = new URLSearchParams(part.split('=', 1)[0] + '=').keys().next().value;
+    return !/^(?:key|api[-_]key|access_token|authorization)$/i.test(name);
+  }).join('&');
+  const url = provider.baseUrl + '/responses' + (options.action || '') + (query ? '?' + query : '');
   const payload = body.model === targetModel ? rawBody : replaceResponseModel(rawBody, targetModel);
   return upstreamFetch(provider, url, {
     method: 'POST',

@@ -39,9 +39,30 @@ export function pricingObject(pricing) {
   return isRecord(pricing) ? pricing : {};
 }
 
-export function modelPrice(pricing, model) {
+// OpenAI Standard: https://developers.openai.com/api/docs/pricing/
+// Only models with a published 272K tier; never infer rates from a GPT prefix.
+const longContextModels = new Set([
+  'gpt-5.4', 'gpt-5.4-pro', 'gpt-5.5', 'gpt-5.5-pro',
+  'gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.6-sol',
+  'gpt-6-luna', 'gpt-6-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra',
+  'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra',
+]);
+
+function count(usage, field) {
+  return Number(usage[field] ?? usage[`${field}Tokens`]) || 0;
+}
+
+export function modelPrice(pricing, model, usage) {
   const value = pricing instanceof Map ? pricing.get(model) : pricing?.[model];
-  return isRecord(value) ? value : undefined;
+  if (!isRecord(value)) return undefined;
+  if (!usage || !longContextModels.has(model)) return value;
+  // The adapter already split total input into three non-overlapping buckets.
+  const total = count(usage, 'input') + count(usage, 'cacheRead') + count(usage, 'cacheWrite');
+  if (total <= 272_000) return value;
+  return {
+    input: value.input * 2, cacheRead: (value.cacheRead ?? 0) * 2,
+    cacheWrite: (value.cacheWrite ?? 0) * 2, output: value.output * 1.5,
+  };
 }
 
 /**
@@ -74,13 +95,7 @@ export function resolveMultiplier(multipliers, model) {
 /** 根据 Anthropic 语义的四类 token，返回美元金额；无法计价时返回 null。multiplier 为逐项倍率 */
 export function calculateCostUsd(usage, pricing, model, multiplier) {
   if (!usage || !model) return null;
-  const price = modelPrice(pricing, model);
+  const price = modelPrice(pricing, model, usage);
   if (!price) return null;
-  const tokens = {
-    input: Number(usage.input ?? usage.inputTokens) || 0,
-    cacheRead: Number(usage.cacheRead ?? usage.cacheReadTokens) || 0,
-    cacheWrite: Number(usage.cacheWrite ?? usage.cacheWriteTokens) || 0,
-    output: Number(usage.output ?? usage.outputTokens) || 0,
-  };
-  return PRICE_FIELDS.reduce((sum, field) => sum + tokens[field] * Number(price[field] ?? 0) * Number(multiplier?.[field] ?? 1), 0) / 1_000_000;
+  return PRICE_FIELDS.reduce((sum, field) => sum + count(usage, field) * Number(price[field] ?? 0) * Number(multiplier?.[field] ?? 1), 0) / 1_000_000;
 }

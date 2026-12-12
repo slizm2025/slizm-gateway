@@ -99,6 +99,14 @@
     draft = agent ? Object.fromEntries(fields.map((field) => [field, agent[field] ?? (field === "name" || field === "description" || field === "prompt" ? "" : null)])) : null;
     initial = JSON.stringify(draft);
     populateEditor(); renderBoard(); updateStatus();
+    if (ask && agent) {
+      $("sa-editor-form").scrollTop = 0;
+      const inspector = $("subagents-inspector");
+      if (inspector.getBoundingClientRect().top > window.innerHeight / 2) {
+        inspector.scrollIntoView({ block: "start" });
+      }
+      if (agent.isNew) $("sa-field-name").focus();
+    }
   }
   function renderBoard() {
     const board = $("subagents-board");
@@ -117,7 +125,7 @@
       const route = node("div", "sa-route");
       route.append(node("strong", "sa-model-name", modelName(agent.model)), node("small", "sa-route-detail", modelInfo(agent.model)));
       card.append(route);
-      card.addEventListener("click", () => { choose(agent); if (window.innerWidth < 1100) $("subagents-inspector").scrollIntoView({ block: "start" }); });
+      card.addEventListener("click", () => choose(agent));
       board.append(card);
     }
     if (!list.length) board.append(node("p", "sa-empty-result", "没有匹配的子代理"));

@@ -230,7 +230,7 @@ export function finishUsage(entry, { status = 500, usage, error } = {}) {
   item.baseCostUsd = u ? calculateCostUsd(u, entry.pricing, entry.model) : null;
   if (entry.priceMultiplier) item.priceMultiplier = entry.priceMultiplier;
   // 记下当时的单价，管理页据此展示逐项计费过程；之后改价不影响已记账的明细
-  const price = item.baseCostUsd === null ? undefined : modelPrice(entry.pricing, entry.model);
+  const price = item.baseCostUsd === null ? undefined : modelPrice(entry.pricing, entry.model, u);
   if (price) item.unitPrice = { input: price.input, output: price.output, cacheRead: price.cacheRead, cacheWrite: price.cacheWrite };
   item.costUsd = u ? calculateCostUsd(u, entry.pricing, entry.model, entry.priceMultiplier) : null;
   if (error) item.error = summarizeError(error);

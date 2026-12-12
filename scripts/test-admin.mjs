@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAdminServer } from '../src/admin/server.js';
 import { calculateTrend, parsePeriodRange, resolveTrendStep, TREND_OTHER_KEY } from '../src/admin/data.js';
+import { readAdminLogs, readJournaldTail } from '../src/admin/logs.js';
 import { ROOT } from '../src/config.js';
 import { computeRevision } from '../src/admin/settings.js';
 import { pricingChangeRequiresRestart } from '../src/runtime-pricing.js';
@@ -329,6 +330,22 @@ test('Log cleanup truncates both gateway log files and requires an authenticated
   });
   const cookie = (session.headers['set-cookie']?.[0] || session.headers['set-cookie']).split(';')[0];
 
+  const outLogs = await requestHttp({
+    host: '127.0.0.1', port, path: '/api/logs?source=out&limit=20',
+    headers: { Host: `127.0.0.1:${port}`, Cookie: cookie },
+  });
+  assert.equal(outLogs.status, 200);
+  assert.equal(outLogs.json.logSource, 'file');
+  assert.deepEqual(outLogs.json.lines, ['out-line']);
+
+  const errLogs = await requestHttp({
+    host: '127.0.0.1', port, path: '/api/logs?source=err&limit=20',
+    headers: { Host: `127.0.0.1:${port}`, Cookie: cookie },
+  });
+  assert.equal(errLogs.status, 200);
+  assert.equal(errLogs.json.logSource, 'file');
+  assert.deepEqual(errLogs.json.lines, ['err-line']);
+
   const wrongOrigin = await requestHttp({
     host: '127.0.0.1', port, path: '/api/logs/clear', method: 'POST',
     headers: { Host: `127.0.0.1:${port}`, Origin: 'http://evil.test', Cookie: cookie },
@@ -343,6 +360,156 @@ test('Log cleanup truncates both gateway log files and requires an authenticated
   assert.equal(cleared.json.ok, true);
   assert.equal(await readFile(join(fixture.logDir, 'gateway.out.log'), 'utf8'), '');
   assert.equal(await readFile(join(fixture.logDir, 'gateway.err.log'), 'utf8'), '');
+});
+
+test('journald helper reads a recent merged batch with minimal fields and filters by priority', async () => {
+  const commands = [];
+  const runCommand = async (file, args, options) => {
+    commands.push({ file, args, options });
+    return { stdout: [
+      JSON.stringify({ MESSAGE: 'stdout normal', PRIORITY: '6' }),
+      JSON.stringify({ MESSAGE: 'stderr failure', PRIORITY: '3' }),
+      JSON.stringify({ MESSAGE: 'stderr normal', PRIORITY: '6' }),
+    ].join('\n') };
+  };
+  const options = { logSource: 'journald', limit: 200, journald: { runCommand } };
+
+  const all = await readAdminLogs(options);
+  assert.deepEqual(all, {
+    lines: ['stdout normal', 'stderr failure', 'stderr normal'],
+    truncated: false,
+    logSource: 'journald',
+  });
+  assert.equal(commands[0].file, '/usr/bin/journalctl');
+  assert.ok(commands[0].args.includes('--output-fields=MESSAGE,PRIORITY'));
+  assert.ok(commands[0].args.includes('--lines=501'));
+  assert.equal(commands[0].args.some((arg) => arg === '_STREAM=stdout' || arg === '_STREAM=stderr'), false);
+  assert.equal(commands[0].args.some((arg) => arg.startsWith('_TRANSPORT=')), false, 'merged view must not filter by stream');
+
+  const errors = await readAdminLogs({ ...options, errorsOnly: true });
+  assert.deepEqual(errors.lines, ['stderr failure']);
+});
+
+test('journald helper retries once with a smaller recent batch after maxBuffer', async () => {
+  const commands = [];
+  const runCommand = async (file, args, options) => {
+    commands.push({ file, args, options });
+    if (commands.length === 1) {
+      const error = new Error('stdout maxBuffer length exceeded');
+      error.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      error.killed = true;
+      throw error;
+    }
+    return { stdout: Array.from({ length: 251 }, (_, index) => (
+      JSON.stringify({ MESSAGE: `line ${index}`, PRIORITY: '6' })
+    )).join('\n') };
+  };
+
+  const result = await readJournaldTail({ maxEntries: 5000, runCommand });
+  assert.equal(commands.length, 2);
+  assert.ok(commands[0].args.includes('--lines=501'));
+  assert.ok(commands[1].args.includes('--lines=251'));
+  assert.ok(commands[1].args.includes('--output-fields=MESSAGE,PRIORITY'));
+  assert.equal(result.truncated, true);
+  assert.equal(result.lines.length, 250);
+  assert.equal(result.lines[0], 'line 1');
+  assert.equal(result.lines.at(-1), 'line 250');
+});
+
+test('journald error filter keeps semantic failures at PRIORITY 6 and their multiline detail', async () => {
+  const runCommand = async () => ({ stdout: [
+    JSON.stringify({ MESSAGE: 'console normal', PRIORITY: '6' }),
+    JSON.stringify({ MESSAGE: 'system failure', PRIORITY: '3' }),
+    JSON.stringify({ MESSAGE: '✗ Responses failure\nupstream returned HTTP 502', PRIORITY: '6' }),
+    JSON.stringify({ MESSAGE: 'Responses failure without console marker\nrequest detail', PRIORITY: '6' }),
+    JSON.stringify({ MESSAGE: 'plain console output\nsecond normal line', PRIORITY: '6' }),
+  ].join('\n') });
+
+  const result = await readAdminLogs({
+    logSource: 'journald',
+    limit: 200,
+    errorsOnly: true,
+    journald: { runCommand },
+  });
+
+  assert.deepEqual(result.lines, [
+    'system failure',
+    '✗ Responses failure',
+    'upstream returned HTTP 502',
+    'Responses failure without console marker',
+    'request detail',
+  ]);
+});
+
+test('journald error filter ignores millisecond timestamps that look like 4xx/5xx', async () => {
+  const runCommand = async () => ({ stdout: [
+    JSON.stringify({ MESSAGE: '[2026-12-11 13:39:28.579] [gw_a] ← messages ⇒ gpt · adapter · 200 · 首字节 1.4s · 共 3.9s', PRIORITY: '6' }),
+    JSON.stringify({ MESSAGE: '[2026-12-11 13:40:19.506] [gw_b] → responses ⇒ gpt · direct · 输入≈5.4K', PRIORITY: '6' }),
+    JSON.stringify({ MESSAGE: '[2026-12-11 13:40:19.487] [gw_c] ✗ responses ⇒ gpt · direct · 502 · 2.8s', PRIORITY: '6' }),
+  ].join('\n') });
+
+  const result = await readAdminLogs({
+    logSource: 'journald',
+    limit: 200,
+    errorsOnly: true,
+    journald: { runCommand },
+  });
+
+  assert.deepEqual(result.lines, ['[2026-12-11 13:40:19.487] [gw_c] ✗ responses ⇒ gpt · direct · 502 · 2.8s']);
+});
+
+test('journald log HTTP reports source info and rejects clearing', async (t) => {
+  const fixture = await createFixture();
+  t.after(async () => fixture.cleanup());
+
+  let commandArgs = null;
+  const sessionSecret = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
+  const server = createAdminServer({
+    configPath: fixture.configPath,
+    logDir: fixture.logDir,
+    ledgerDir: fixture.ledgerDir,
+    backupDir: fixture.backupDir,
+    stateDir: fixture.stateDir,
+    sessionSecret,
+    logSource: 'journald',
+    journald: {
+      runCommand: async (file, args) => {
+        commandArgs = args;
+        return { stdout: [
+          JSON.stringify({ MESSAGE: 'stdout normal', PRIORITY: '6' }),
+          JSON.stringify({ MESSAGE: 'stderr failure', PRIORITY: '3' }),
+          JSON.stringify({ MESSAGE: '✗ Responses failure\nupstream detail', PRIORITY: '6' }),
+        ].join('\n') };
+      },
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => new Promise((resolve) => server.close(resolve)));
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const session = await requestHttp({
+    host: '127.0.0.1', port, path: '/api/session', method: 'POST',
+    headers: { Host: `127.0.0.1:${port}`, Origin: origin, Authorization: `Bearer ${sessionSecret}` },
+  });
+  const cookie = (session.headers['set-cookie']?.[0] || session.headers['set-cookie']).split(';')[0];
+
+  const logs = await requestHttp({
+    host: '127.0.0.1', port, path: '/api/logs?source=err&errors=1',
+    headers: { Host: `127.0.0.1:${port}`, Cookie: cookie },
+  });
+  assert.equal(logs.status, 200);
+  assert.equal(logs.json.logSource, 'journald');
+  assert.deepEqual(logs.json.lines, ['stderr failure', '✗ Responses failure', 'upstream detail']);
+  assert.ok(commandArgs.includes('--output-fields=MESSAGE,PRIORITY'));
+  assert.ok(commandArgs.includes('--lines=501'));
+
+  const cleared = await requestHttp({
+    host: '127.0.0.1', port, path: '/api/logs/clear', method: 'POST',
+    headers: { Host: `127.0.0.1:${port}`, Origin: origin, Cookie: cookie },
+  });
+  assert.equal(cleared.status, 409);
+  assert.match(cleared.json.error, /journald/);
 });
 
 test('Settings save preserves unknown fields/keys, handles stale revision, validation and atomic save', async (t) => {

@@ -678,7 +678,8 @@ function parseLogLine(raw) {
   const body = match?.[4] ?? line;
   const event = /^([→←✗⚠↻⊘]) (\S+)(?: (.*))?$/.exec(body);
   const detail = (event?.[3] ?? '').replace(/^· /, '');
-  const alias = ['messages', 'responses'].includes(event?.[2]) ? /^\S+/.exec(detail)?.[0] : event?.[2];
+  const firstToken = /^\S+/.exec(detail)?.[0];
+  const alias = ['messages', 'responses', 'gemini'].includes(event?.[2]) && firstToken && firstToken !== '⇒' ? firstToken : event?.[2];
   return { line, date: match?.[1], time: match?.[2], id: match?.[3]?.toLowerCase(), body, icon: event?.[1], route: event?.[2], alias, detail };
 }
 function splitClientIcon(detail) {

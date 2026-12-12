@@ -152,7 +152,7 @@
       <span class="brand-mark" aria-hidden="true">
         <svg viewBox="0 0 24 24"><circle cx="7.5" cy="12" r="4.5"/><circle class="brand-mark-pin" cx="7.5" cy="12" r="1.6"/><path d="M12 12h3.5c2.5 0 3-4.5 5.5-4.5"/><path d="M15.5 12c2.5 0 3 4.5 5.5 4.5"/></svg>
       </span>
-      <span class="brand-title">Slizm Gateway<small>本地管理控制台</small></span>
+      <span class="brand-title">Slizm Gateway<small>网关控制台</small></span>
     </div>
     <nav class="app-nav" aria-label="控制台主要导航">
       <span class="nav-indicator" id="nav-indicator" aria-hidden="true"></span>
@@ -180,7 +180,7 @@
       </button>
     </nav>
     <div class="sidebar-footer">
-      <span class="sidebar-host">本地网关 · <span class="num-font">127.0.0.1</span></span>
+      <span class="sidebar-host num-font" id="console-host"></span>
       <button id="btn-collapse-sidebar" class="btn btn-ghost btn-icon" type="button" title="收起侧栏" aria-label="收起侧栏" aria-expanded="true">
         <svg class="lucide-icon" viewBox="0 0 24 24"><use href="#icon-panel-left"/></svg>
       </button>
@@ -210,7 +210,7 @@
         <svg class="lucide-icon" viewBox="0 0 24 24"><use id="icon-theme" href="#icon-sun"/></svg>
         <span id="theme-text">浅色</span>
       </button>
-      <button id="btn-open-restart" class="btn btn-secondary" title="重启本地网关服务" aria-label="重启本地网关服务">
+      <button id="btn-open-restart" class="btn btn-secondary" title="重启网关服务" aria-label="重启网关服务">
         <svg class="lucide-icon" viewBox="0 0 24 24"><use href="#icon-refresh"/></svg>
         <span>重启网关</span>
       </button>
@@ -228,7 +228,18 @@
     <div id="overview-error-banner" class="banner banner-danger hidden">
       <div id="overview-error-msg" class="banner-content"></div>
     </div>
-    <div class="view-heading"><h1 id="current-view-title">运行概览</h1><span id="current-view-description">请求与消耗实时概况</span></div>
+    <div class="view-heading"><h1 id="current-view-title">运行概览</h1><span id="current-view-description">请求与消耗实时概况</span>
+      <div id="refresh-tools" class="toolbar-group toolbar-right">
+        <span id="overview-updated-at" class="meta-label">更新于: -</span>
+        <span id="auto-refresh-state" class="meta-label auto-refresh-state" aria-live="polite"></span>
+        <button id="btn-auto-refresh" class="btn btn-icon" type="button" aria-pressed="true" title="暂停自动刷新" aria-label="暂停自动刷新">
+          <svg class="lucide-icon" viewBox="0 0 24 24"><use id="icon-auto-refresh" href="#icon-pause"/></svg>
+        </button>
+        <button id="btn-refresh-overview" class="btn btn-icon" title="立即刷新概览数据" aria-label="立即刷新概览数据">
+          <svg class="lucide-icon" viewBox="0 0 24 24"><use href="#icon-refresh"/></svg>
+        </button>
+      </div>
+    </div>
     <!-- 概览与用量分析共用筛选条件 -->
       <div id="overview-filters" class="toolbar">
         <div class="toolbar-group time-filter">
@@ -297,20 +308,53 @@
           </select>
         </div>
 
-        <div class="toolbar-group toolbar-right">
-          <span id="overview-updated-at" class="meta-label">更新于: -</span>
-          <span id="auto-refresh-state" class="meta-label auto-refresh-state" aria-live="polite"></span>
-          <button id="btn-auto-refresh" class="btn btn-icon" type="button" aria-pressed="true" title="暂停自动刷新" aria-label="暂停自动刷新">
-            <svg class="lucide-icon" viewBox="0 0 24 24"><use id="icon-auto-refresh" href="#icon-pause"/></svg>
-          </button>
-          <button id="btn-refresh-overview" class="btn btn-icon" title="立即刷新概览数据" aria-label="立即刷新概览数据">
-            <svg class="lucide-icon" viewBox="0 0 24 24"><use href="#icon-refresh"/></svg>
-          </button>
-        </div>
       </div>
 
     <!-- VIEW 1: 运行概览 (Overview) -->
     <section id="view-overview" class="view-panel">
+      <!-- 核心指标 -->
+      <div class="metrics-grid">
+        <div class="metric-tile">
+          <div class="metric-label">请求数<svg id="pulse-requests" aria-hidden="true" viewBox="0 0 96 24"></svg></div>
+          <div class="metric-value num-font" id="m-requests">0</div>
+          <div class="metric-sub">
+            <span class="text-danger" id="m-errors">0 错误</span> ·
+            <span class="text-muted" id="m-cancelled">0 取消</span>
+          </div>
+        </div>
+
+        <div class="metric-tile">
+          <div class="metric-label">费用（原价 USD）<svg id="pulse-cost" aria-hidden="true" viewBox="0 0 96 24"></svg></div>
+          <div class="metric-value num-font" id="m-cost">$0.0000</div>
+          <div class="metric-sub" id="m-cost-sub">已计费: 0 / 未计价: 0</div>
+        </div>
+
+        <div class="metric-tile">
+          <div class="metric-label">Tokens<svg id="pulse-tokens" aria-hidden="true" viewBox="0 0 96 24"></svg></div>
+          <div class="metric-value num-font" id="m-tokens">0</div>
+          <div class="metric-sub">
+            入 <span id="m-input" class="num-font">0</span> / 出 <span id="m-output" class="num-font">0</span>
+          </div>
+        </div>
+
+        <div class="metric-tile">
+          <div class="metric-label">缓存读 / 写<svg id="pulse-cache" aria-hidden="true" viewBox="0 0 96 24"></svg></div>
+          <div class="metric-value num-font" id="m-cache">0 / 0</div>
+          <div class="metric-sub" title="缓存读取 / (普通输入 + 缓存读取 + 缓存写入)">命中率 <span id="m-cache-hit" class="num-font">—</span> · 未上报 <span id="m-unreported" class="num-font">0</span></div>
+        </div>
+      </div>
+
+      <section class="traffic-summary" aria-label="TPS 统计">
+        <h2>Token 吞吐量</h2>
+        <dl>
+          <div><dt>末 60 秒 TPS</dt><dd id="m-tps-current" class="num-font">-</dd></div>
+          <div><dt>分钟峰值 TPS</dt><dd id="m-tps-peak" class="num-font">-</dd></div>
+          <div><dt>时段平均 TPS</dt><dd id="m-tps-avg" class="num-font">-</dd></div>
+          <div><dt>平均输出 TPS</dt><dd id="m-output-tps" class="num-font">-</dd></div>
+        </dl>
+      </section>
+      <details class="routing" id="routing" open>
+        <summary><svg class="lucide-icon" viewBox="0 0 24 24"><use href="#icon-arrow-right"/></svg>请求路径<span id="routing-status" class="num-font"></span></summary>
       <!-- 交换台：Agent 请求源 -> 线路交换台（统一入口 + 协议适配器）-> 上游线路（真实模型） -->
       <div class="switchboard" id="switchboard" aria-labelledby="switchboard-title">
 
@@ -371,7 +415,6 @@
               <span class="sb-io-tag num-font">OUT</span>
               <span class="sb-port sb-port-out" id="sb-exit-port" aria-hidden="true"></span>
             </div>
-            <p class="sb-core-foot">点击适配器，展开它支持的全部转换</p>
           </div>
         </section>
 
@@ -411,47 +454,7 @@
           <span class="sb-legend-note">实时状态 · 1 秒　指标 · 所选时段</span>
         </p>
       </div>
-      <!-- 核心指标 -->
-      <div class="metrics-grid">
-        <div class="metric-tile">
-          <div class="metric-label">请求数</div>
-          <div class="metric-value num-font" id="m-requests">0</div>
-          <div class="metric-sub">
-            <span class="text-danger" id="m-errors">0 错误</span> ·
-            <span class="text-muted" id="m-cancelled">0 取消</span>
-          </div>
-        </div>
-
-        <div class="metric-tile">
-          <div class="metric-label">费用（原价 USD）</div>
-          <div class="metric-value num-font" id="m-cost">$0.0000</div>
-          <div class="metric-sub" id="m-cost-sub">已计费: 0 / 未计价: 0</div>
-        </div>
-
-        <div class="metric-tile">
-          <div class="metric-label">Tokens</div>
-          <div class="metric-value num-font" id="m-tokens">0</div>
-          <div class="metric-sub">
-            入 <span id="m-input" class="num-font">0</span> / 出 <span id="m-output" class="num-font">0</span>
-          </div>
-        </div>
-
-        <div class="metric-tile">
-          <div class="metric-label">缓存读 / 写</div>
-          <div class="metric-value num-font" id="m-cache">0 / 0</div>
-          <div class="metric-sub" title="缓存读取 / (普通输入 + 缓存读取 + 缓存写入)">命中率 <span id="m-cache-hit" class="num-font">—</span> · 未上报 <span id="m-unreported" class="num-font">0</span></div>
-        </div>
-      </div>
-
-      <section class="traffic-summary" aria-label="TPS 统计">
-        <h2>Token 吞吐量</h2>
-        <dl>
-          <div><dt>末 60 秒 TPS</dt><dd id="m-tps-current" class="num-font">-</dd></div>
-          <div><dt>分钟峰值 TPS</dt><dd id="m-tps-peak" class="num-font">-</dd></div>
-          <div><dt>时段平均 TPS</dt><dd id="m-tps-avg" class="num-font">-</dd></div>
-          <div><dt>平均输出 TPS</dt><dd id="m-output-tps" class="num-font">-</dd></div>
-        </dl>
-      </section>
+      </details>
 
       <!-- 趋势图表区 (Canvas 自绘) -->
       <div class="section-container">
@@ -605,6 +608,7 @@
       <div class="section-container">
         <div class="section-header">
           <h2 class="section-title">最近请求历史</h2>
+          <input id="recent-search" type="search" class="form-input" placeholder="搜索请求 ID、模型、路由或状态码" aria-label="筛选最近请求">
         </div>
         <div class="table-scroll-wrap">
           <table class="data-table" id="table-recent">
@@ -816,15 +820,16 @@
     <section id="view-logs" class="view-panel hidden">
       <div class="toolbar">
         <div class="toolbar-group">
-          <label class="toolbar-label">日志通道</label>
+          <label id="logs-source-label" class="toolbar-label">日志通道</label>
           <div class="segmented-control" id="logs-source" role="radiogroup" aria-label="日志源通道">
             <button class="seg-btn active" data-value="out" role="radio" aria-checked="true" title="标准输出">stdout 标准输出</button>
             <button class="seg-btn" data-value="err" role="radio" aria-checked="false" title="错误输出">stderr 错误输出</button>
           </div>
+          <span id="logs-source-journald" class="toolbar-label hidden">journald 合并流</span>
         </div>
 
         <div class="toolbar-group">
-          <label class="form-check-label form-switch" title="仅查看包含错误标志的日志">
+          <label id="logs-errors-label" class="form-check-label form-switch" title="仅查看包含错误标志的日志">
             <input type="checkbox" id="logs-errors-toggle" class="form-check-input" role="switch">
             <span>仅看错误</span>
           </label>
@@ -896,7 +901,17 @@
           </button>
         </div>
 
-        <div class="settings-read-section">
+        <div class="settings-browser">
+          <div id="settings-scope" class="segmented-control" role="group" aria-label="配置分类">
+            <button type="button" class="seg-btn active" data-scope="all" aria-pressed="true">全部</button>
+            <button type="button" class="seg-btn" data-scope="providers" aria-pressed="false">提供商</button>
+            <button type="button" class="seg-btn" data-scope="routes" aria-pressed="false">路由</button>
+            <button type="button" class="seg-btn" data-scope="pricing" aria-pressed="false">价格</button>
+          </div>
+          <input id="settings-search" class="form-input" type="search" placeholder="搜索提供商、路由或模型" aria-label="搜索配置" autocomplete="off">
+        </div>
+        <p id="settings-no-match" class="settings-empty hidden" role="status">没有匹配的配置</p>
+        <div class="settings-read-section" data-group="providers">
           <div class="section-header">
             <h3 class="section-title">上游提供商</h3>
             <div class="section-tools">
@@ -909,7 +924,7 @@
           <div id="settings-providers-readonly" class="settings-provider-list"></div>
         </div>
 
-        <div class="settings-read-section">
+        <div class="settings-read-section" data-group="routes">
           <div class="section-header">
             <h3 class="section-title">路由映射</h3>
             <div class="section-tools">
@@ -935,7 +950,7 @@
           </div>
         </div>
 
-        <div class="settings-read-section">
+        <div class="settings-read-section" data-group="pricing">
           <div class="section-header">
             <h3 class="section-title">模型价格（USD / 1M tokens）</h3>
             <div class="section-tools">
@@ -992,12 +1007,12 @@
           <div class="form-group">
             <label class="form-check-label form-switch" title="开启后网关将记录每个请求的详细入参和响应日志">
               <input type="checkbox" id="setting-log-requests" class="form-check-input" role="switch">
-              <span>记录请求详细日志 (logRequests)</span>
+              <span>记录请求详细日志</span>
             </label>
           </div>
 
           <div class="form-group">
-            <label for="setting-default-route" class="form-label">默认路由 (defaultRoute)</label>
+            <label for="setting-default-route" class="form-label">默认路由</label>
             <select id="setting-default-route" class="form-select" title="未匹配到别名时使用的默认路由规则">
               <option value="">(无默认路由)</option>
             </select>
@@ -1039,10 +1054,10 @@
           <table class="data-table" id="table-routes-edit">
             <thead>
               <tr>
-                <th>路由别名 (Alias)</th>
-                <th>目标提供商 (Provider)</th>
-                <th>目标模型 (Model)</th>
-                <th>客户端配置文件 (Profile)</th>
+                <th>路由别名</th>
+                <th>目标提供商</th>
+                <th>目标模型</th>
+                <th>客户端配置</th>
                 <th class="th-action">操作</th>
               </tr>
             </thead>

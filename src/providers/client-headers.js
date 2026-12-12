@@ -11,6 +11,7 @@ const DROP_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization',
   'proxy-authenticate', 'transfer-encoding', 'te', 'trailer', 'upgrade',
   'content-length', 'content-encoding', 'expect', 'authorization', 'x-api-key',
+  'x-goog-api-key',
   // DeepSeek Harness 的账户凭据只对 DeepSeek 账户平台有效，等同于客户端凭据，
   // 必须和 authorization / x-api-key 一样换成上游自己的 key，不能转发出去。
   'x-dsh-auth-token',
@@ -71,7 +72,8 @@ function hasHeaderPrefix(incoming, prefix) {
 // dsh-llm-deepseek 自带的 x-deepseek-harness-* 头才是稳定指纹。
 const HARNESS_USER_AGENT = /(?:^|[\s/])deepseek[-_ ]?harness(?:[/\s(]|$)/;
 const CLAUDE_CODE_USER_AGENT = /(?:^|[\s/])claude(?:-code|-cli)?(?:[/\s]|$)/;
-const CODEX_USER_AGENT = /(?:^|[\s/])codex(?:[/\s-]|$)/;
+const CODEX_USER_AGENT = /(?:^|[\s/])codex(?:[/\s_-]|$)/;
+const GEMINI_USER_AGENT = /(?:^|[\s/])(?:gemini(?:-cli)?|google-genai|genai-js|google-api-(?:nodejs|python|go))(?=[/\s(-]|$)/;
 
 /** 置信度最高的 DeepSeek Harness 线索：只有该客户端的适配器会发出这些头。 */
 function hasHarnessMarker(headers, incoming) {
@@ -105,6 +107,7 @@ export function detectClient(incoming = {}) {
   ) return 'codex';
 
   if (/deepseek/.test(ua) || hasHeaderPrefix(incoming, 'x-deepseek-')) return 'deepseek';
+  if (GEMINI_USER_AGENT.test(ua) || headers.has('x-goog-api-client')) return 'gemini';
   return 'unknown';
 }
 

@@ -122,3 +122,39 @@ export function adaptBodyForModelSeries(body, upstreamModel) {
     || JSON.stringify(out.messages) !== JSON.stringify(body.messages);
   return changed ? out : body;
 }
+
+function rewriteGeminiInstruction(instruction) {
+  if (typeof instruction === 'string') return rewriteSystemText(instruction);
+  if (!instruction || typeof instruction !== 'object') return instruction;
+  if (!Array.isArray(instruction.parts)) return instruction;
+  return {
+    ...instruction,
+    parts: instruction.parts.map((p) =>
+      p && typeof p === 'object' && typeof p.text === 'string'
+        ? { ...p, text: rewriteSystemText(p.text) }
+        : p,
+    ),
+  };
+}
+
+/**
+ * 原生 Gemini generateContent 请求体（/v1beta/models/*）的系列适配：
+ * 改写 systemInstruction / system_instruction 中的第三方身份句与 Harness 品牌词，
+ * 没有实际改动时原样返回同一个对象，调用方据此保留原始请求字节透传。
+ */
+export function adaptGeminiNativeBodyForModelSeries(body, upstreamModel) {
+  if (modelSeries(upstreamModel) !== 'gemini') return body;
+  if (!body || typeof body !== 'object') return body;
+  let changed = false;
+  const out = { ...body };
+  for (const key of ['systemInstruction', 'system_instruction']) {
+    if (out[key] !== undefined) {
+      const next = rewriteGeminiInstruction(out[key]);
+      if (JSON.stringify(next) !== JSON.stringify(out[key])) {
+        out[key] = next;
+        changed = true;
+      }
+    }
+  }
+  return changed ? out : body;
+}

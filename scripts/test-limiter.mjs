@@ -1,6 +1,7 @@
 // 验证 limiter：并发闸门 + 429/503 退避重试。
 // 用假上游注入故障，不碰真实网络。
 import { withUpstream, retryDelayMs, isRetryableStatus, gateStats, extractCauseDetails, formatErrorMessage } from '../src/limiter.js';
+import { probeResponsesOverload } from '../src/responses-overload.js';
 
 let pass = 0;
 let fail = 0;
@@ -36,6 +37,8 @@ console.log('  2. retryDelayMs 尊重上游 retry-after');
 console.log('─'.repeat(70));
 check('retry-after: 2 → 2250ms', retryDelayMs(mkRes(429, { retryAfter: '2' }), 1) === 2250, String(retryDelayMs(mkRes(429, { retryAfter: '2' }), 1)));
 check('retry-after 不缩短上游冷却期', retryDelayMs(mkRes(429, { retryAfter: '9999' }), 1) === 9999250);
+check('retry-after-ms 优先于秒级提示', retryDelayMs({ headers: new Headers({ 'retry-after-ms': '300.5', 'retry-after': '5' }) }, 1) === 551);
+check('无效 retry-after-ms 回退到 retry-after', retryDelayMs({ headers: new Headers({ 'retry-after-ms': '-1', 'retry-after': '2' }) }, 1) === 2250);
 const noHeader = retryDelayMs(mkRes(503), 1);
 check('无 header → 指数退避 800~1040ms', noHeader >= 800 && noHeader <= 1040, String(noHeader));
 check('无 header 时退避随次数增长', retryDelayMs(mkRes(503), 3) > retryDelayMs(mkRes(503), 1));
@@ -318,6 +321,169 @@ console.log('  15. 循环安全与多层 cause / AggregateError 提取');
   const details = extractCauseDetails(topErr);
   check('正确收集嵌套 codes', details.codes.includes('ECONNREFUSED') && details.codes.includes('ENOTFOUND'));
   check('格式化保持消息链', formatErrorMessage(topErr) === 'fetch failed: aggregate failure: sub1 connect failed: sub2 dns failed');
+}
+
+console.log('─'.repeat(70));
+console.log('  16. 上游建议等待过长：不内联等待，直接交还 503');
+{
+  // CPA 凭据失效时报 503 + retry-after: 1799，旧实现会内联睡 30 分钟，客户端 2 分钟就断开
+  const provider = { name: 'fake-j', maxConcurrency: 1, maxAttempts: 4 };
+  const body = JSON.stringify({ error: { type: 'auth_unavailable', message: 'no auth available (providers=codex)' } });
+  const original = new Response(body, {
+    status: 503,
+    headers: { 'content-type': 'application/json', 'retry-after': '1799', 'retry-after-ms': '1799000' },
+  });
+  let n = 0;
+  let gaveUp;
+  const t0 = Date.now();
+  const result = await withUpstream(provider, async () => {
+    n++;
+    return original;
+  }, { onWaitGiveUp: (attempt, why, ms) => { gaveUp = { attempt, why, ms }; } });
+  const elapsed = Date.now() - t0;
+  check('long 503 is returned without buffering or rewriting', result.res === original && !original.bodyUsed);
+  const text = await result.res.text();
+  check('不内联等待，立即返回', elapsed < 500, `elapsed=${elapsed}ms`);
+  check('只向上游发了一次请求', n === 1, `n=${n}`);
+  check('状态码原样保留 503', result.res.status === 503, String(result.res.status));
+  check('错误体透传给客户端', text.includes('no auth available'), text.slice(0, 80));
+  check('retry-after 原样保留', result.res.headers.get('retry-after') === '1799', String(result.res.headers.get('retry-after')));
+  check('onWaitGiveUp 收到上游建议时长', gaveUp?.attempt === 1 && gaveUp?.ms === 1799250, JSON.stringify(gaveUp));
+  result.release();
+  check('放弃等待后闸门已归还', gateStats()['fake-j'].active === 0, JSON.stringify(gateStats()['fake-j']));
+}
+{
+  // Each wait fits alone, but 850 ms + 14,450 ms exceeds the 15 s limit.
+  const provider = { name: 'fake-k', maxConcurrency: 1, maxAttempts: 4 };
+  let n = 0;
+  let gaveUp = 0;
+  const t0 = Date.now();
+  const result = await withUpstream(provider, async () => {
+    n++;
+    return new Response('{}', {
+      status: 503,
+      headers: { 'retry-after': n === 1 ? '0.6' : '14.2' },
+    });
+  }, { onWaitGiveUp: () => { gaveUp++; } });
+  const elapsed = Date.now() - t0;
+  check('累计超预算时在第 2 次尝试后放弃', n === 2 && gaveUp === 1, `n=${n} gaveUp=${gaveUp}`);
+  check('放弃前只等了第一次建议的 0.85s 左右', elapsed >= 700 && elapsed < 3000, `elapsed=${elapsed}ms`);
+  check('第二次仍是 503 原样返回', result.res.status === 503, String(result.res.status));
+  result.release();
+  check('闸门已归还', gateStats()['fake-k'].active === 0, JSON.stringify(gateStats()['fake-k']));
+}
+
+for (const cancel of [false, true]) {
+  const provider = { name: `large-error-${cancel}`, maxConcurrency: 1, maxAttempts: 2 };
+  const chunks = [Buffer.alloc(65536, 0xff), Buffer.from([0, 0xfe]), Buffer.from('tail')];
+  let attempts = 0, reads = 0, cancelled;
+  const { res, release } = await withUpstream(provider, async () => {
+    if (++attempts > 1) return new Response('unexpected retry');
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (reads < chunks.length) controller.enqueue(chunks[reads++]);
+        else controller.close();
+      },
+      cancel(reason) { cancelled = reason; },
+    }, { highWaterMark: 0 }), { status: 503, statusText: 'Busy', headers: { 'retry-after': '0' } });
+  }, { retryWindowMs: 3000 });
+  check('oversized refusal stops probing at overflow', attempts === 1 && reads === 2 && !cancelled);
+  check('original HTTP metadata retained', res.status === 503 && res.statusText === 'Busy' && res.headers.get('retry-after') === '0');
+  check('stream owns the slot', gateStats()[provider.name].active === 1);
+  if (cancel) {
+    await res.body.cancel('disconnect');
+    check('disconnect cancels upstream', cancelled === 'disconnect');
+  } else {
+    check('binary prefix, overflow and tail survive', Buffer.from(await res.arrayBuffer()).equals(Buffer.concat(chunks)));
+  }
+  release();
+  release();
+  check('stream releases once', gateStats()[provider.name].active === 0);
+}
+{
+  let attempts = 0;
+  const result = await withUpstream({ name: 'exact-limit', maxAttempts: 2 }, async () =>
+    ++attempts === 1 ? new Response(Buffer.alloc(65536), { status: 429, headers: { 'retry-after': '0' } }) : new Response('ok'));
+  check('exactly 64 KiB remains retryable', attempts === 2 && result.res.ok);
+  result.release();
+}
+
+console.log('  17. Retry deadline applies to re-admission, not in-flight success');
+for (const stream of [false, true]) {
+  const kind = stream ? 'SSE' : 'HTTP';
+  const provider = { name: `retry-deadline-queue-${kind}`, maxConcurrency: 1, maxAttempts: 2 };
+  const refusal = stream ? 'data: {"type":"error","error":{"code":"server_is_overloaded","headers":{"retry-after":"0"}}}\n\n' : 'original refusal';
+  let unblock;
+  const blocked = new Promise((resolve) => { unblock = resolve; });
+  const watchdog = setTimeout(unblock, 1800);
+  let holder;
+  let attempts = 0;
+  const result = await withUpstream(provider, async () => {
+    attempts++;
+    return new Response(refusal, stream ? { headers: { 'content-type': 'text/event-stream' } }
+      : { status: 503, headers: { 'retry-after': '0' } });
+  }, {
+    retryWindowMs: 450,
+    probeResponse: stream ? (res) => probeResponsesOverload(res) : undefined,
+    signal: AbortSignal.timeout(1200),
+    onRetry() { holder = withUpstream(provider, async () => { await blocked; return new Response('healthy'); }); },
+  }).catch((error) => error);
+  check(`${kind}: expired retry cannot leave the queue and send`, attempts === 1 && gateStats()[provider.name].waiting === 0);
+  check(`${kind}: expired retry returns the previous refusal`, result.res?.status === (stream ? 200 : 503) && await result.res.text() === refusal);
+  result.release?.();
+  clearTimeout(watchdog);
+  unblock();
+  (await holder)?.release();
+  check(`${kind}: deadline and holder return every gate slot`, gateStats()[provider.name].active === 0);
+}
+{
+  const provider = { name: 'retry-deadline-success', maxConcurrency: 1, maxAttempts: 2 };
+  let attempts = 0;
+  const result = await withUpstream(provider, async () => {
+    if (++attempts === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return new Response('refused', { status: 503, headers: { 'retry-after': '0' } });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return new Response('healthy');
+  }, { retryWindowMs: 450 });
+  check('initial work does not consume the retry window and a started attempt may finish', attempts === 2 && result.res.ok);
+  result.release();
+}
+{
+  const original = new Response('capacity refusal');
+  const result = await withUpstream({ name: 'short-capacity-advice', maxAttempts: 2 }, async () => original, {
+    retryWindowMs: 3000,
+    capacityProbeKey: 'sol',
+    probeResponse: (res) => ({ res, retry: { delayMs: 5250, reason: 'capacity', bufferedResponse: () => new Response('snapshot') } }),
+    onRetry: () => check('must not shorten a 5s hint just because 3s remain', false),
+  });
+  check('out-of-budget short advice is returned unchanged', result.res === original && await result.res.text() === 'capacity refusal');
+  result.release();
+}
+{
+  let attempts = 0;
+  const message = '{"error":{"type":"auth_unavailable"}}';
+  const result = await withUpstream({ name: 'auth-unavailable', maxAttempts: 2 }, async () => {
+    attempts++;
+    return new Response(message, { status: 503, headers: { 'retry-after': '1' } });
+  }, { retryWindowMs: 45000, capacityProbeKey: 'sol' });
+  check('opted-in Responses does not retry a CPA auth refusal with short advice', attempts === 1 && result.res.status === 503 && await result.res.text() === message);
+  result.release();
+}
+{
+  const provider = { name: '503-cooldown', maxAttempts: 2 };
+  const options = { retryWindowMs: 45000, capacityProbeKey: 'sol', probeResponse: (res) => probeResponsesOverload(res) };
+  const blocked = await withUpstream(provider, async () => new Response('no auth', { status: 503, headers: { 'retry-after': '58' } }), options);
+  blocked.release();
+  const refusal = 'data: {"type":"error","error":{"code":"server_is_overloaded","headers":{"retry-after":"354"}}}\n\n';
+  let attempts = 0;
+  const next = await withUpstream(provider, async () => {
+    attempts++;
+    return new Response(refusal, { headers: { 'content-type': 'text/event-stream' } });
+  }, options);
+  check('a 58s HTTP cooldown blocks early probes for later requests to the same model', attempts === 1 && await next.res.text() === refusal);
+  next.release();
 }
 
 console.log('═'.repeat(70));

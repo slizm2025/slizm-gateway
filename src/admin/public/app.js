@@ -84,6 +84,7 @@
     // 请求日志状态
     logs: {
       source: "out",
+      logSource: "file",
       errorsOnly: false,
       q: "",
       follow: true,
@@ -211,7 +212,10 @@
     tableRecentBody: document.querySelector("#table-recent tbody"),
 
     // 日志
+    logsSourceLabel: $("logs-source-label"),
     logsSource: $("logs-source"),
+    logsSourceMerged: $("logs-source-journald"),
+    logsErrorsLabel: $("logs-errors-label"),
     logsErrorsToggle: $("logs-errors-toggle"),
     logsSearch: $("logs-search"),
     btnToggleFollow: $("btn-toggle-follow"),
@@ -639,6 +643,7 @@
       state.settings.draft = JSON.parse(state.settings.initialDraftJson || "null");
       renderSettingsMode();
     }
+    if (state.activeView !== targetView) window.scrollTo?.(0, 0);
     state.activeView = targetView;
     const viewLabels = {
       overview: ["运行概览", "请求与消耗实时概况"],
@@ -656,6 +661,7 @@
     positionNavIndicator();
 
     els.overviewFilters.classList.toggle("hidden", targetView !== "overview" && targetView !== "usage");
+    $("refresh-tools").classList.toggle("hidden", targetView !== "overview" && targetView !== "usage");
     els.viewOverview.classList.toggle("hidden", targetView !== "overview");
     els.viewUsage.classList.toggle("hidden", targetView !== "usage");
     els.viewLogs.classList.toggle("hidden", targetView !== "logs");
@@ -915,12 +921,13 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const SB_KNOWN_AGENTS = ["claudecode", "codex", "deepseek-harness"];
   const SB_AGENT_NAMES = { claudecode: "Claude Code", codex: "Codex", "deepseek-harness": "DeepSeek Harness", deepseek: "DeepSeek", gemini: "Gemini", unknown: "未识别 Agent" };
-  const SB_PROTOCOL_LABELS = { messages: "Messages", responses: "Responses", "chat-completions": "Chat Completions" };
-  const SB_ENDPOINTS = { messages: "/v1/messages", responses: "/v1/responses" };
+  const SB_PROTOCOL_LABELS = { messages: "Messages", responses: "Responses", "chat-completions": "Chat Completions", "gemini-native": "Gemini Native" };
+  const SB_ENDPOINTS = { messages: "/v1/messages", responses: "/v1/responses", "gemini-native": "/v1beta/models/*" };
   // 每个入口协议适配器能做的转换，与 server.js 选择上游协议的分支一致；配置中出现的其它组合会追加显示
   const SB_CONVERSIONS = {
-    messages: ["messages", "responses", "chat-completions"],
-    responses: ["responses", "messages", "chat-completions"]
+    messages: ["messages", "responses", "chat-completions", "gemini-native"],
+    responses: ["responses", "messages", "chat-completions", "gemini-native"],
+    "gemini-native": ["gemini-native"]
   };
   // 流动虚线：每个 Agent 占一格，多个 Agent 共用一条线时各色交替出现
   const SB_FLOW_DASH = 10;
@@ -929,6 +936,7 @@
 
   function renderSwitchboardCore(online, gwMeta = {}, unknown = false) {
     const active = state.switchboardActiveCount;
+    $("routing-status").textContent = unknown ? "实时状态不可用" : !online ? "离线" : active ? formatNumber(active) + " 个请求进行中" : "空闲";
     setReading(els.sbActive, unknown ? "?" : online ? formatNumber(active) : "—");
     els.sbActive.classList.toggle("is-live", !unknown && online && active > 0);
     els.sbCoreLamp.className = "sb-lamp " + (unknown ? "" : !online ? "is-fault" : active > 0 ? "is-live" : "is-on");
@@ -1984,6 +1992,7 @@
   }
 
   function drawSwitchboardWires() {
+    if ($("routing").open === false) return;
     if (typeof document.createElementNS !== "function") return;
     const liveAgents = state.switchboard.liveUnknown ? []
       : [...new Set(state.switchboard.active.map((request) => switchboardAgentLabel(request.clientType)))].sort();
@@ -1997,6 +2006,33 @@
     connectSwitchboardFlowTracks(external, internal);
     stopSwitchboardFlow();
     animateSwitchboardFlow();
+  }
+
+  // Aggregate adjacent time buckets to keep each miniature chart bounded.
+  function renderPulses(points) {
+    if (!document.createElementNS) return;
+    const count = Math.min(32, points.length);
+    const series = {
+      requests: row => row.requests,
+      cost: row => row.baseCostUsd ?? row.costUsd,
+      tokens: row => row.totalTokens,
+      cache: row => (row.cacheRead || 0) + (row.cacheWrite || 0)
+    };
+    for (const [name, value] of Object.entries(series)) {
+      const svg = $("pulse-" + name);
+      const bins = Array(count).fill(0);
+      points.forEach((point, i) => {
+        bins[Math.floor(i * count / points.length)] += Number(value(point)) || 0;
+      });
+      const peak = Math.max(0, ...bins);
+      if (!peak || count < 2) {
+        svg.replaceChildren();
+        continue;
+      }
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", bins.map((n, i) => 'M' + ((i + 0.5) * 96 / count) + ' 23v-' + (1 + 21 * n / peak)).join(' '));
+      svg.replaceChildren(path);
+    }
   }
 
   function renderOverview(data) {
@@ -2053,6 +2089,7 @@
     // 滑动时段每分钟都会整体左移一个桶：按时间找回刚才钉住/悬停的点，而不是沿用下标
     const activeTime = state.trendData[state.trendActiveIndex]?.time;
     state.trendData = Array.isArray(data.trend) ? data.trend : [];
+    renderPulses(state.trendData);
     state.trendModels = Array.isArray(data.trendModels) ? data.trendModels : [];
     state.trendIndex = state.trendData.map((item) => new Map((Array.isArray(item.models) ? item.models : []).map((row) => [row.key, row])));
     state.trendStepInfo = data.trendStep || null;
@@ -2083,7 +2120,7 @@
     renderModelsTable(data.models || []);
 
     // 最近请求历史
-    renderRecentTable(data.recent || []);
+    filterRecent(data.recent || []);
     state.hasRendered = true;
   }
 
@@ -2303,6 +2340,13 @@
     });
   }
 
+  function filterRecent(recent) {
+    const query = $("recent-search").value.trim().toLowerCase();
+    const rows = query ? recent.filter(item => [item.requestId, item.route, item.provider, item.model,
+      item.status || (item.error ? "ERR" : 200)].join(" ").toLowerCase().includes(query)) : recent;
+    renderRecentTable(rows);
+  }
+
   function renderRecentTable(recent) {
     els.tableRecentBody.innerHTML = "";
     if (recent.length === 0) {
@@ -2310,7 +2354,7 @@
       const td = document.createElement("td");
       td.colSpan = 10;
       td.className = "text-center text-muted";
-      td.textContent = "暂无历史记录";
+      td.textContent = $("recent-search").value.trim() ? "没有匹配的请求" : "暂无历史记录";
       tr.appendChild(td);
       els.tableRecentBody.appendChild(tr);
       return;
@@ -3176,7 +3220,7 @@
     const run = () => {
       layoutFrame = null;
       positionNavIndicator();
-      if (state.activeView === "settings" && state.settings.isEditing) syncStickyOffset();
+      if (state.activeView === "settings") syncStickyOffset();
       if (state.activeView !== "overview") return;
       drawTrendChart();
       drawSwitchboardWires(false);
@@ -3198,6 +3242,26 @@
   }
 
   // --- 视图 2: 请求日志 ---
+  function applyLogSourceMode(logSource) {
+    const journald = logSource === "journald";
+    state.logs.logSource = journald ? "journald" : "file";
+    state.logs.source = journald ? "journald" : (state.logs.source === "err" ? "err" : "out");
+    els.logsSourceLabel.classList.toggle("hidden", journald);
+    els.logsSource.classList.toggle("hidden", journald);
+    els.logsSourceMerged.classList.toggle("hidden", !journald);
+    els.btnClearLogs.disabled = journald;
+    els.btnClearLogs.setAttribute("aria-disabled", String(journald));
+    els.btnClearLogs.title = journald
+      ? "journald 日志由 systemd 管理，无法从管理台清空"
+      : "清空 stdout 与 stderr 日志文件";
+    els.btnClearLogs.setAttribute("aria-label", journald ? "journald 日志不可清空" : "清空日志文件");
+    const errorsTitle = journald
+      ? "仅查看 journald PRIORITY <= 3 或包含错误标志的日志"
+      : "仅查看包含错误标志的日志";
+    els.logsErrorsLabel.title = errorsTitle;
+    els.logsErrorsToggle.title = errorsTitle;
+  }
+
   async function fetchLogs() {
     try {
       const p = new URLSearchParams({
@@ -3291,6 +3355,7 @@
   }
 
   function renderLogs(data) {
+    applyLogSourceMode(data.logSource);
     els.logsTruncatedWarning.classList.toggle("hidden", !data.truncated);
     const lines = Array.isArray(data.lines) ? data.lines : [];
     // 同一通道与筛选条件下，上次最后一行之后的内容视为新到达
@@ -3336,7 +3401,7 @@
     els.settingsReadonly.classList.toggle("hidden", state.settings.isEditing);
     els.settingsEditor.classList.toggle("hidden", !state.settings.isEditing);
     els.settingsErrorsBanner.classList.add("hidden");
-    if (state.settings.isEditing) syncStickyOffset();
+    syncStickyOffset();
     updateSettingsDirty();
   }
 
@@ -3359,6 +3424,56 @@
     return button;
   }
 
+  const settingsNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  function compareSettingsNames(left, right) {
+    const a = String(left ?? "").trim();
+    const b = String(right ?? "").trim();
+    if (!a) return b ? 1 : 0;
+    if (!b) return -1;
+    return settingsNameCollator.compare(a, b);
+  }
+  function sortedSettingsEntries(items, getName) {
+    return (items || [])
+      .map((item, index) => ({ item, index }))
+      .sort((a, b) => compareSettingsNames(getName(a.item), getName(b.item)) || a.index - b.index);
+  }
+  function sortedSettingsObjectEntries(object) {
+    return sortedSettingsEntries(Object.entries(object || {}), ([key]) => key).map(({ item }) => item);
+  }
+
+  function filterSettingsBrowser() {
+    const scope = $("settings-scope").querySelector('[aria-pressed="true"]')?.dataset.scope || "all";
+    const query = $("settings-search").value.trim().toLowerCase();
+    let found = false;
+    els.settingsReadonly.querySelectorAll("[data-group]").forEach(section => {
+      const selected = scope === "all" || section.dataset.group === scope;
+      let matches = 0;
+      section.querySelectorAll(".settings-provider, tbody tr").forEach(row => {
+        const visible = !query || (!row.querySelector(".settings-empty[colspan]") && row.textContent.toLowerCase().includes(query));
+        row.classList.toggle("is-filtered-out", !visible);
+        if (visible) matches++;
+      });
+      const visible = selected && (!query || matches > 0);
+      section.classList.toggle("hidden", !visible);
+      found ||= visible;
+    });
+    $("settings-no-match").classList.toggle("hidden", found || !query);
+  }
+
+  // Reuse the table headers as inline labels when rows stack on narrow screens.
+  function labelSettingsTables(root) {
+    root.querySelectorAll("table").forEach(table => {
+      const labels = Array.from(table.querySelectorAll("thead th"), th => th.textContent);
+      table.querySelectorAll("tbody tr").forEach(row => {
+        Array.from(row.cells).forEach((cell, i) => {
+          if (cell.colSpan > 1 || !labels[i]) return;
+          cell.dataset.label = labels[i];
+          cell.querySelector("input:not([aria-label]), select:not([aria-label])")?.setAttribute("aria-label", labels[i]);
+        });
+      });
+    });
+  }
+
   function renderSettingsReadonly(config) {
     const providers = config.providers || [];
     const routes = config.routes || [];
@@ -3369,7 +3484,7 @@
 
     els.settingsProvidersReadonly.replaceChildren();
     if (!providers.length) settingsText(els.settingsProvidersReadonly, "p", "settings-empty", "暂无上游提供商");
-    providers.forEach((provider, index) => {
+    sortedSettingsEntries(providers, (provider) => provider.name).forEach(({ item: provider, index }) => {
       const details = document.createElement("details");
       details.className = "settings-provider";
       const summary = document.createElement("summary");
@@ -3404,7 +3519,7 @@
         settingsText(field, "strong", "settings-field-value num-font", value);
         body.appendChild(field);
       });
-      const models = Object.entries(provider.models || {});
+      const models = sortedSettingsObjectEntries(provider.models);
       const mapping = document.createElement("div");
       mapping.className = "settings-model-mapping";
       settingsText(mapping, "span", "settings-field-label", "模型映射");
@@ -3418,7 +3533,7 @@
         });
       } else settingsText(mapping, "span", "settings-empty", "无映射");
       body.appendChild(mapping);
-      const multRows = readMultiplierRows(provider);
+      const multRows = sortedSettingsEntries(readMultiplierRows(provider), (row) => row.model).map(({ item }) => item);
       const mult = document.createElement("div");
       mult.className = "settings-model-mapping";
       settingsText(mult, "span", "settings-field-label", "价格倍率");
@@ -3442,7 +3557,7 @@
       cell.colSpan = 5;
       els.settingsRoutesReadonly.appendChild(row);
     }
-    routes.forEach((route, index) => {
+    sortedSettingsEntries(routes, (route) => route.alias).forEach(({ item: route, index }) => {
       const row = document.createElement("tr");
       [route.alias, route.provider, route.model || "原样转发", route.clientProfile || "auto"]
         .forEach((value) => settingsText(row, "td", "num-font", value));
@@ -3461,7 +3576,7 @@
       cell.colSpan = 6;
       els.settingsPricingReadonly.appendChild(row);
     }
-    pricingRows.forEach((price, index) => {
+    sortedSettingsEntries(pricingRows, (price) => price.model).forEach(({ item: price, index }) => {
       const row = document.createElement("tr");
       [price.model, ...PRICE_FIELDS.map(([k]) => "$" + price[k])].forEach((value) => settingsText(row, "td", "num-font", value));
       const action = document.createElement("td");
@@ -3470,6 +3585,8 @@
       row.appendChild(action);
       els.settingsPricingReadonly.appendChild(row);
     });
+    labelSettingsTables(els.settingsReadonly);
+    filterSettingsBrowser();
   }
 
   function leaveSettingsEditor() {
@@ -3694,12 +3811,12 @@
       td.colSpan = 6;
       els.pricingTbody.appendChild(tr);
     }
-    rows.forEach((row, idx) => {
+    sortedSettingsEntries(rows, (row) => row.model).forEach(({ item: row, index: idx }) => {
       const tr = priceEditRow(row, "上游模型 ID", () => {
         rows.splice(idx, 1);
         renderSettings(draft);
       });
-      state.settings.anchors.pricing.push({ el: tr, focus: tr.children[0]?.children[0], text: () => row.model || "" });
+      state.settings.anchors.pricing.push({ index: idx, el: tr, focus: tr.children[0]?.children[0], text: () => row.model || "" });
       els.pricingTbody.appendChild(tr);
     });
   }
@@ -3723,6 +3840,7 @@
 
     // 渲染模型价格表单
     renderPricingForm(draft);
+    labelSettingsTables(els.settingsEditor);
 
     els.settingsJumpProviders.textContent = formatNumber((draft.providers || []).length);
     els.settingsJumpRoutes.textContent = formatNumber((draft.routes || []).length);
@@ -3747,13 +3865,13 @@
   // 滚动到指定条目、闪烁高亮并聚焦第一个输入框
   function focusSettingsItem(kind, index) {
     const list = state.settings.anchors[kind] || [];
-    const anchor = index === "last" ? list[list.length - 1] : list[index];
+    const anchor = index === "last" ? list[list.length - 1] : list.find((item) => item.index === index);
     if (!anchor) return;
     if (anchor.el.classList.contains("is-filtered-out")) {
       els.settingsFilter.value = "";
       applySettingsFilter();
     }
-    anchor.el.scrollIntoView?.({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    anchor.el.scrollIntoView?.({ block: kind === "provider" ? "start" : "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     anchor.el.classList.remove("is-flash");
     void anchor.el.offsetWidth;
     anchor.el.classList.add("is-flash");
@@ -3827,7 +3945,7 @@
   function renderDefaultRouteSelect(draft) {
     const currentVal = draft.defaultRoute || "";
     const opts = ['<option value="">(无默认路由)</option>'];
-    (draft.providers || []).forEach((provider) => {
+    sortedSettingsEntries(draft.providers || [], (provider) => provider.name).forEach(({ item: provider }) => {
       if (provider.name) {
         opts.push(`<option value="${escapeHtml(provider.name)}">${escapeHtml(provider.name)}</option>`);
       }
@@ -3852,7 +3970,7 @@
 
     // 提供商多时默认只展开新建的卡片，其余收起为一行摘要，避免整页过长
     const collapseByDefault = providers.length > 2;
-    providers.forEach((p, idx) => {
+    sortedSettingsEntries(providers, (provider) => provider.name).forEach(({ item: p, index: idx }) => {
       if (p._open === undefined) p._open = !collapseByDefault;
       const card = document.createElement("div");
       card.className = "provider-card" + (p._open ? " is-open" : "");
@@ -3918,7 +4036,8 @@
       const fType = createSelectField("API 协议类型", [
         { label: "Anthropic", value: "anthropic" },
         { label: "OpenAI", value: "openai" },
-        { label: "Gemini", value: "gemini" }
+        { label: "Gemini (OpenAI 兼容)", value: "gemini" },
+        { label: "Gemini Native (原生)", value: "gemini-native" }
       ], p.apiType || "anthropic", (val) => {
         p.apiType = val;
         if (val !== "openai") p.messagesTransport = "auto";
@@ -3960,27 +4079,27 @@
       row2.className = "sub-grid";
 
       const keyPlaceholder = p.hasApiKey ? "(已配置密钥，留空保持不变)" : "(未配置 API 密钥)";
-      const fKey = createFormField("API 密钥 (apiKey)", "password", "", (val) => {
+      const fKey = createFormField("API 密钥", "password", "", (val) => {
         p.apiKey = val; // 留空则在提交时不覆盖
       }, keyPlaceholder);
       row2.appendChild(fKey);
 
-      const fConcurrency = createFormField("最大并发数 (maxConcurrency)", "number", p.maxConcurrency ?? 3, (val) => {
+      const fConcurrency = createFormField("最大并发数", "number", p.maxConcurrency ?? 3, (val) => {
         p.maxConcurrency = parseInt(val, 10) || 1;
       });
       row2.appendChild(fConcurrency);
 
-      const fAttempts = createFormField("重试次数 (maxAttempts)", "number", p.maxAttempts ?? 4, (val) => {
+      const fAttempts = createFormField("最大尝试次数", "number", p.maxAttempts ?? 4, (val) => {
         p.maxAttempts = parseInt(val, 10) || 1;
       });
       row2.appendChild(fAttempts);
 
-      const fConnTimeout = createFormField("连接超时 (connectTimeoutMs)", "number", p.connectTimeoutMs ?? 30000, (val) => {
+      const fConnTimeout = createFormField("连接超时（毫秒）", "number", p.connectTimeoutMs ?? 30000, (val) => {
         p.connectTimeoutMs = parseInt(val, 10) || 30000;
       });
       row2.appendChild(fConnTimeout);
 
-      const fReqTimeout = createFormField("请求超时 (requestTimeoutMs)", "number", p.requestTimeoutMs ?? 600000, (val) => {
+      const fReqTimeout = createFormField("请求超时（毫秒）", "number", p.requestTimeoutMs ?? 600000, (val) => {
         p.requestTimeoutMs = parseInt(val, 10) || 600000;
       });
       row2.appendChild(fReqTimeout);
@@ -3992,11 +4111,12 @@
       modelsWrap.className = "form-group";
       const lbl = document.createElement("label");
       lbl.className = "form-label";
-      lbl.textContent = "模型别名映射 (models 映射字典 JSON)";
+      lbl.textContent = "模型别名映射 · JSON";
       const txt = document.createElement("textarea");
       txt.className = "form-textarea num-font";
-      txt.rows = 3;
-      txt.value = JSON.stringify(p.models || {}, null, 2);
+      txt.rows = Math.min(10, Math.max(4, Object.keys(p.models || {}).length + 2));
+      txt.id = lbl.htmlFor = "provider-models-" + idx;
+      txt.value = JSON.stringify(Object.fromEntries(sortedSettingsObjectEntries(p.models)), null, 2);
       txt.addEventListener("change", () => {
         try {
           p.models = JSON.parse(txt.value);
@@ -4055,9 +4175,10 @@
       card.appendChild(body);
       const firstInput = fName.querySelector("input");
       state.settings.anchors.provider.push({
+        index: idx,
         el: card,
         focus: firstInput && !firstInput.disabled ? firstInput : toggle,
-        text: () => [p.name, p.baseUrl, p.apiType, ...Object.keys(p.models || {}), ...Object.values(p.models || {}).map(String)].join(" ")
+        text: () => [p.name, p.baseUrl, p.apiType, ...sortedSettingsObjectEntries(p.models).flat()].join(" ")
       });
       els.providersList.appendChild(card);
     });
@@ -4079,9 +4200,11 @@
       return;
     }
 
-    const providerNames = (draft.providers || []).map((p) => p.name).filter(Boolean);
+    const providerNames = sortedSettingsEntries(draft.providers || [], (provider) => provider.name)
+      .map(({ item: provider }) => provider.name)
+      .filter(Boolean);
 
-    routes.forEach((r, idx) => {
+    sortedSettingsEntries(routes, (route) => route.alias).forEach(({ item: r, index: idx }) => {
       const tr = document.createElement("tr");
 
       // 路由别名
@@ -4158,11 +4281,12 @@
       tdAction.appendChild(btnDel);
       tr.appendChild(tdAction);
 
-      state.settings.anchors.route.push({ el: tr, focus: inAlias, text: () => [r.alias, r.provider, r.model, r.clientProfile].join(" ") });
+      state.settings.anchors.route.push({ index: idx, el: tr, focus: inAlias, text: () => [r.alias, r.provider, r.model, r.clientProfile].join(" ") });
       els.routesTbody.appendChild(tr);
     });
   }
 
+  let fieldId = 0;
   function createFormField(labelText, type, value, onChange, placeholder = "") {
     const wrap = document.createElement("div");
     wrap.className = "form-group";
@@ -4170,6 +4294,7 @@
     lbl.className = "form-label";
     lbl.textContent = labelText;
     const inp = document.createElement("input");
+    inp.id = lbl.htmlFor = "config-field-" + fieldId++;
     inp.type = type;
     inp.className = "form-input" + (type === "number" ? " num-font" : "");
     inp.value = value;
@@ -4187,6 +4312,7 @@
     lbl.className = "form-label";
     lbl.textContent = labelText;
     const sel = document.createElement("select");
+    sel.id = lbl.htmlFor = "config-field-" + fieldId++;
     sel.className = "form-select";
     options.forEach((opt) => {
       const o = document.createElement("option");
@@ -4340,6 +4466,16 @@
 
   // --- 事件绑定初始化 ---
   function initEvents() {
+    $("console-host").textContent = window.location.host;
+    $("console-host").title = window.location.host;
+    const routing = $("routing");
+    routing.open = readPref("gateway-admin-routing", "open") === "open";
+    routing.addEventListener("toggle", () => {
+      writePref("gateway-admin-routing", routing.open ? "open" : "closed");
+      if (routing.open) drawSwitchboardWires();
+      else stopSwitchboardFlow();
+    });
+
     // 导航标签点击
     els.navTabs.forEach((tab) => {
       tab.addEventListener("click", () => {
@@ -4640,6 +4776,7 @@
     });
 
     els.btnClearLogs.addEventListener("click", () => {
+      if (state.logs.logSource === "journald") return;
       els.clearLogsErrorMsg.classList.add("hidden");
       els.modalClearLogs.classList.remove("hidden");
       els.btnCancelClearLogs.focus();
@@ -4695,7 +4832,7 @@
       const query = String(els.settingsFilter.value || "").trim();
       if (!query || !state.settings.draft) return;
       (state.settings.draft.providers || []).forEach((provider, index) => {
-        const anchor = state.settings.anchors.provider[index];
+        const anchor = state.settings.anchors.provider.find((item) => item.index === index);
         if (anchor && !anchor.el.classList.contains("is-filtered-out") && !provider._open) {
           provider._open = true;
           anchor.el.classList.add("is-open");
@@ -4707,8 +4844,8 @@
       if (e.key !== "Enter") return;
       e.preventDefault();
       for (const kind of ["provider", "route", "pricing"]) {
-        const index = state.settings.anchors[kind].findIndex((anchor) => !anchor.el.classList.contains("is-filtered-out"));
-        if (index >= 0) return focusSettingsItem(kind, index);
+        const anchor = state.settings.anchors[kind].find((item) => !item.el.classList.contains("is-filtered-out"));
+        if (anchor) return focusSettingsItem(kind, anchor.index);
       }
     });
     const setAllProvidersOpen = (open) => {
@@ -4720,6 +4857,18 @@
     els.btnCollapseProviders.addEventListener("click", () => setAllProvidersOpen(false));
 
     // 只读视图：在具体条目旁点“编辑 / 添加”，直接进入编辑并定位
+    $("recent-search").addEventListener("input", () => filterRecent(state.overviewData?.recent || []));
+    $("settings-search").addEventListener("input", filterSettingsBrowser);
+    $("settings-scope").addEventListener("click", event => {
+      const target = event.target.closest("[data-scope]");
+      if (!target) return;
+      $("settings-scope").querySelectorAll("button").forEach(button => {
+        button.classList.toggle("active", target === button);
+        button.setAttribute("aria-pressed", String(target === button));
+      });
+      filterSettingsBrowser();
+      els.settingsReadonly.scrollIntoView?.({ block: "start" });
+    });
     els.settingsReadonly.addEventListener("click", (e) => {
       const button = e.target.closest?.("[data-settings-open]");
       if (!button) return;

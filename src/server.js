@@ -1,5 +1,8 @@
 // Local Anthropic Messages gateway with provider routing and safe retries.
 import http from 'node:http';
+import { isUtf8 } from 'node:buffer';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -9,14 +12,16 @@ import { upstreamFetch, readResponseText } from './upstream-fetch.js';
 import * as anthropic from './providers/anthropic.js';
 import * as openai from './providers/openai.js';
 import * as gemini from './providers/gemini.js';
+import * as geminiNative from './providers/gemini-native.js';
 import * as responses from './providers/responses.js';
 import * as messagesResponses from './providers/messages-to-responses.js';
 import { openAIToAnthropicStream, anthropicJsonToStream, convertJsonResponse, SSE_HEADERS } from './stream.js';
 import { withUpstream, gateStats, configureProviderLimits, networkErrorCode, isSafeToRetryNetworkError, isRetryableStatus, formatErrorMessage } from './limiter.js';
-import { modelSeries, messagesTransportFor, adaptBodyForModelSeries, adaptResponsesBodyForModelSeries } from './model-series.js';
+import { modelSeries, messagesTransportFor, adaptBodyForModelSeries, adaptResponsesBodyForModelSeries, adaptGeminiNativeBodyForModelSeries } from './model-series.js';
 import { createRequestProfile, forwardEndToEndHeaders, hasProxyForwardingHeaders } from './providers/client-headers.js';
 import { replaceResponseModel } from './providers/response-body.js';
 import { createSseDecoder } from './sse.js';
+import { isResponsesErrorEvent, probeResponsesOverload, RESPONSES_PROBE_WINDOW_MS, RESPONSES_RETRY_WINDOW_MS } from './responses-overload.js';
 import { createRuntimePricing, publishPricingControl } from './runtime-pricing.js';
 import { beginUsage, finishUsage, recordStreamUsage, estimateInputTokens, usageStats, summarizeError } from './usage.js';
 
@@ -72,6 +77,27 @@ function json(res, status, obj, headers = {}) {
 }
 function errorResponse(res, status, message, type = 'api_error', headers) {
   json(res, status, { type: 'error', error: { type, message: redact(String(message)) } }, headers);
+}
+const GEMINI_STATUS_BY_HTTP = {
+  400: 'INVALID_ARGUMENT',
+  401: 'UNAUTHENTICATED',
+  403: 'PERMISSION_DENIED',
+  404: 'NOT_FOUND',
+  413: 'INVALID_ARGUMENT',
+  429: 'RESOURCE_EXHAUSTED',
+  500: 'INTERNAL',
+  502: 'UNAVAILABLE',
+  503: 'UNAVAILABLE',
+  504: 'DEADLINE_EXCEEDED',
+};
+function geminiErrorResponse(res, status, message, headers) {
+  json(res, status, {
+    error: {
+      code: status,
+      message: redact(String(message)),
+      status: GEMINI_STATUS_BY_HTTP[status] ?? 'INTERNAL',
+    },
+  }, headers);
 }
 const pad = (n, width = 2) => String(n).padStart(width, '0');
 /** 本地时间（用户在 UTC+8），到毫秒：2026-09-25 05:04:03.128 */
@@ -143,7 +169,7 @@ function requestLog(requestId, clientType, message) {
   }
   return log(requestId, `${event[1]} ${event[2]}${rest} ${clientTag(clientType)}`);
 }
-function readBody(req, limit = 64 * 1024 * 1024) {
+function readBody(req, limit = 64 * 1024 * 1024, binary = false) {
   return new Promise((resolve, reject) => {
     let chunks = [];
     let size = 0;
@@ -157,11 +183,39 @@ function readBody(req, limit = 64 * 1024 * 1024) {
         reject(Object.assign(new Error(`请求体超过 ${limit} 字节上限`), { status: 413 }));
       } else chunks.push(chunk);
     });
-    req.on('end', () => { if (!failed) resolve(Buffer.concat(chunks).toString('utf8')); });
+    req.on('end', () => {
+      if (failed) return;
+      const bytes = Buffer.concat(chunks);
+      resolve(binary ? bytes : bytes.toString('utf8'));
+    });
     req.on('error', reject);
     req.on('aborted', () => reject(new Error('客户端取消请求体上传')));
   });
 }
+const responsesDecoders = new Map([
+  ['gzip', zlib.gunzip], ['deflate', zlib.inflate], ['br', zlib.brotliDecompress], ['zstd', zlib.zstdDecompress],
+]);
+
+async function readResponsesBody(req) {
+  const limit = 64 * 1024 * 1024;
+  const encoding = (req.headers['content-encoding'] || 'identity').trim().toLowerCase();
+  const decode = responsesDecoders.get(encoding);
+  if (encoding !== 'identity' && !decode) {
+    throw Object.assign(new Error('不支持该 Responses 请求压缩格式'), { status: 415 });
+  }
+  let bytes = await readBody(req, limit, true);
+  if (decode) {
+    try {
+      bytes = await promisify(decode)(bytes, { maxOutputLength: limit });
+    } catch (error) {
+      if (error.code === 'ERR_BUFFER_TOO_LARGE') throw Object.assign(new Error('解压后请求体超过 64 MiB'), { status: 413 });
+      throw new Error('Responses 请求解压失败');
+    }
+  }
+  if (!isUtf8(bytes)) throw new Error('Responses 请求必须使用 UTF-8');
+  return bytes.toString('utf8');
+}
+
 function validBody(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
   if (typeof body.model !== 'string' || !body.model.trim()) return false;
@@ -174,13 +228,16 @@ function validBody(body) {
 function checkClientAuth(req) {
   const expected = Buffer.from(currentConfig().server.clientToken);
   const auth = req.headers.authorization ?? '';
+  const queryKey = new URL(req.url ?? '/', 'http://localhost').searchParams.get('key') ?? '';
   // DeepSeek Harness 按自己的提供方选择凭据头：api-key 提供方发 x-api-key，
-  // 账户提供方发 x-dsh-auth-token。两者都是客户端凭据，任一匹配即通过；
-  // 转发上游前都会被换掉（见 providers/client-headers.js 的 DROP_HEADERS）。
+  // 账户提供方发 x-dsh-auth-token，Gemini 原生 SDK 发 x-goog-api-key 或 ?key=。
+  // 任一匹配即通过；转发上游前都会被换掉（见 providers/client-headers.js 的 DROP_HEADERS）。
   const candidates = [
     auth.startsWith('Bearer ') ? auth.slice(7) : '',
     req.headers['x-api-key'] ?? '',
     req.headers['x-dsh-auth-token'] ?? '',
+    req.headers['x-goog-api-key'] ?? '',
+    queryKey,
   ];
   return candidates.some((value) => { const b = Buffer.from(String(value)); return b.length === expected.length && timingSafeEqual(b, expected); });
 }
@@ -241,7 +298,7 @@ function createResponsesMonitor(contentType, onUsage) {
   let failed = false;
   let size = 0;
   const chunks = [];
-  const state = { error: null, terminal: false };
+  const state = { error: null, terminal: false, done: false };
   let upstreamUsage = {};
   const inspect = (payload) => {
     const response = payload.response ?? payload;
@@ -249,15 +306,15 @@ function createResponsesMonitor(contentType, onUsage) {
       upstreamUsage = openai.mergeOpenAIUsage(upstreamUsage, response.usage);
       onUsage(openai.anthropicUsageFromOpenAI(upstreamUsage));
     }
-    if (payload.type === 'error' || payload.type === 'response.failed' || response.status === 'failed') {
+    if (isResponsesErrorEvent(payload) || response.status === 'failed') {
       const error = payload.error ?? response.error ?? payload;
       state.error = typeof error === 'string' ? error : JSON.stringify(error);
     }
   };
   const decoder = contentType.includes('event-stream') ? createSseDecoder((data) => {
-    if (data === '[DONE]') return;
+    if (data.trim() === '[DONE]') { state.done = true; return; }
     const payload = JSON.parse(data);
-    if (['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(payload.type)) state.terminal = true;
+    if (payload.type === 'response.completed' || payload.type === 'response.incomplete' || isResponsesErrorEvent(payload)) state.terminal = true;
     inspect(payload);
   }) : null;
   state.push = (chunk) => {
@@ -287,9 +344,97 @@ function createResponsesMonitor(contentType, onUsage) {
   return state;
 }
 
-async function relayBody(body, res, signal, onChunk, shouldStop) {
+/** 扫描透传的原生 Gemini SSE / JSON（含数组流）：记录 usageMetadata、finishReason 与流内 error，不延迟或改写字节 */
+function createGeminiNativeMonitor(contentType, onUsage) {
+  let failed = false;
+  let size = 0;
+  const chunks = [];
+  let rawUsage = {};
+  const state = { error: null, finished: false, finishReason: null };
+  const inspectOne = (payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.error) {
+      const err = payload.error;
+      state.error = typeof err === 'string' ? err : (err.message ?? JSON.stringify(err));
+    }
+    if (payload.usageMetadata) {
+      rawUsage = geminiNative.mergeGeminiUsageMetadata(rawUsage, payload.usageMetadata);
+      const u = geminiNative.geminiUsageToAnthropic(rawUsage);
+      if (u) onUsage(u);
+    }
+    const reason = payload.candidates?.[0]?.finishReason;
+    if (reason) {
+      state.finished = true;
+      state.finishReason = reason;
+    }
+  };
+  const inspect = (payload) => {
+    if (Array.isArray(payload)) {
+      for (const item of payload) inspectOne(item);
+      return;
+    }
+    inspectOne(payload);
+  };
+  const decoder = contentType.includes('event-stream') ? createSseDecoder((data) => {
+    if (data === '[DONE]') return;
+    inspect(JSON.parse(data));
+  }) : null;
+  state.push = (chunk) => {
+    if (failed) return;
+    try {
+      if (decoder) decoder.push(chunk);
+      else {
+        size += chunk.byteLength;
+        if (size > 4 * 1024 * 1024) { chunks.length = 0; failed = true; }
+        else chunks.push(chunk);
+      }
+    } catch {
+      failed = true;
+      if (decoder) state.error = 'Upstream Gemini stream contains an invalid or oversized event';
+    }
+  };
+  state.end = () => {
+    if (failed) return;
+    try {
+      if (decoder) decoder.end();
+      else if (size) inspect(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    } catch {
+      if (decoder) state.error = 'Upstream Gemini stream ended with an incomplete event';
+    }
+  };
+  return state;
+}
+
+const GEMINI_NATIVE_ACTION_RE = /^\/(?:v1beta|v1|v1alpha)\/models\/([^/:]+)(?::|%3[aA])(generateContent|streamGenerateContent|countTokens)$/;
+const GEMINI_NATIVE_MODEL_GET_RE = /^\/(?:v1beta|v1alpha)\/models\/([^/:]+)$/;
+
+function parseGeminiNativeRoute(pathname) {
+  const match = GEMINI_NATIVE_ACTION_RE.exec(pathname);
+  if (!match) return null;
+  let model;
+  try { model = decodeURIComponent(match[1]); } catch { model = match[1]; }
+  return { model, action: match[2] };
+}
+
+function parseGeminiNativeModelGetRoute(pathname) {
+  const match = GEMINI_NATIVE_MODEL_GET_RE.exec(pathname);
+  if (!match) return null;
+  let model;
+  try { model = decodeURIComponent(match[1]); } catch { model = match[1]; }
+  return model;
+}
+
+function isGeminiNativePath(pathname) {
+  return pathname === '/v1beta/models'
+    || pathname === '/v1alpha/models'
+    || Boolean(parseGeminiNativeRoute(pathname))
+    || Boolean(parseGeminiNativeModelGetRoute(pathname));
+}
+
+async function relayBody(body, res, signal, onChunk, shouldStop, awaitingTrailer) {
   if (!body) throw new Error('上游缺少响应体');
   const reader = body.getReader();
+  let trailerTimer;
   let bytes = 0;
   try {
     // Forward accepted headers without waiting for the first upstream body chunk.
@@ -302,12 +447,15 @@ async function relayBody(body, res, signal, onChunk, shouldStop) {
       bytes += value.byteLength;
       const writable = res.write(value);
       try { onChunk?.(value); } catch { /* 统计出错不能影响转发 */ }
-      // Anthropic/Responses streams have an explicit terminal event. Some relays
-      // keep the HTTP connection open after sending it, so do not wait for EOF.
+      // Stop after explicit end markers even when the relay keeps HTTP open.
       if (shouldStop?.()) {
         await reader.cancel().catch(() => {});
         if (!res.writableEnded && !res.destroyed) res.end();
         return bytes;
+      }
+      // Allow split Responses trailers, but never extend the deadline on heartbeats.
+      if (!trailerTimer && awaitingTrailer?.()) {
+        trailerTimer = setTimeout(() => reader.cancel().catch(() => {}), 1000);
       }
       if (!writable) {
         await new Promise((resolve, reject) => {
@@ -324,6 +472,7 @@ async function relayBody(body, res, signal, onChunk, shouldStop) {
     res.end();
     return bytes;
   } finally {
+    clearTimeout(trailerTimer);
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
@@ -355,11 +504,16 @@ async function handleMessages(req, res, body, requestId, rawBody) {
   const upstreamModel = targetFor(route);
   const profile = createRequestProfile(provider, upstreamModel, route.clientProfile, req.headers);
   const responsesTransport = provider.apiType === 'openai' && messagesTransportFor(provider, upstreamModel) === 'responses';
+  const isGeminiNative = provider.apiType === 'gemini-native';
   if (responsesTransport) {
     try { messagesResponses.buildResponsesBody(body, upstreamModel); }
     catch (error) { return errorResponse(res, 400, error.message, 'invalid_request_error'); }
   }
-  const upstreamProtocol = provider.apiType === 'anthropic' ? 'messages' : responsesTransport ? 'responses' : 'chat-completions';
+  const upstreamProtocol = provider.apiType === 'anthropic'
+    ? 'messages'
+    : isGeminiNative
+      ? 'gemini-native'
+      : responsesTransport ? 'responses' : 'chat-completions';
   const protocolAdapter = upstreamProtocol === 'messages' ? 'direct' : 'messages-to-' + upstreamProtocol;
   const usage = beginUsage({ requestId, route: route.alias, provider: provider.name, model: upstreamModel, clientType: profile.clientType, inputProtocol: 'messages', upstreamProtocol, adapter: protocolAdapter, ...capturePricing(provider.name, upstreamModel), estimatedInputTokens: estimateInputTokens(body) });
   const requested = { ...body, model: upstreamModel };
@@ -395,12 +549,17 @@ async function handleMessages(req, res, body, requestId, rawBody) {
     const adapter = provider.apiType === 'gemini' ? gemini : responsesTransport ? messagesResponses : openai;
     acquired = await withUpstream(provider, () => {
       attemptStarted = performance.now();
-      return provider.apiType === 'anthropic'
-        ? anthropic.callMessages(provider, outgoing, req.headers, ctx.signal, profile, directRaw)
-        : adapter.callOpenAI(provider, outgoing, upstreamModel, ctx.signal, req.headers, profile);
+      if (provider.apiType === 'anthropic') {
+        return anthropic.callMessages(provider, outgoing, req.headers, ctx.signal, profile, directRaw);
+      }
+      if (isGeminiNative) {
+        return geminiNative.callGeminiFromAnthropic(provider, outgoing, upstreamModel, ctx.signal, req.headers);
+      }
+      return adapter.callOpenAI(provider, outgoing, upstreamModel, ctx.signal, req.headers, profile);
     }, {
       signal: ctx.signal,
       onRetry: (attempt, why, ms) => requestLog(requestId, profile.clientType, `↻ messages ${target} · ${mode} · ${fmtMs(ms)} 后第 ${attempt} 次重试 · ${why}`),
+      onWaitGiveUp: (attempt, why, ms) => requestLog(requestId, profile.clientType, `⇥ messages ${target} · ${mode} · 不内联等待（上游建议 ${fmtMs(ms)}）· ${why}`),
     });
     headersMs = Date.now() - t0;
     const upstream = acquired.res;
@@ -451,12 +610,19 @@ async function handleMessages(req, res, body, requestId, rawBody) {
       let stream;
       let streamError;
       if (contentType.includes('event-stream')) {
-        stream = openAIToAnthropicStream(responsesTransport ? messagesResponses.toChatStream(upstream.body) : upstream.body, route.alias, {
-          onError: (error) => { streamError = error; },
-          onUsage: (u) => recordStreamUsage(usage, u),
-        });
+        stream = isGeminiNative
+          ? geminiNative.geminiToAnthropicStream(upstream.body, route.alias, {
+              onError: (error) => { streamError = error; },
+              onUsage: (u) => recordStreamUsage(usage, u),
+            })
+          : openAIToAnthropicStream(responsesTransport ? messagesResponses.toChatStream(upstream.body) : upstream.body, route.alias, {
+              onError: (error) => { streamError = error; },
+              onUsage: (u) => recordStreamUsage(usage, u),
+            });
       } else {
-        const converted = await convertJsonResponse(upstream, route.alias, adapter);
+        const converted = isGeminiNative
+          ? geminiNative.geminiToAnthropicResponse(await geminiNative.parseGeminiResponse(upstream), route.alias)
+          : await convertJsonResponse(upstream, route.alias, adapter);
         recordStreamUsage(usage, converted.usage);
         stream = anthropicJsonToStream(converted);
       }
@@ -466,7 +632,9 @@ async function handleMessages(req, res, body, requestId, rawBody) {
       if (streamError) finish({ status: 200, mark: '✗', label: '200 流内错误', usageStatus: 502, error: streamError.message, extra: fmtBytes(bytes) });
       else finish({ status: 200, extra: fmtBytes(bytes) });
     } else {
-      const converted = await convertJsonResponse(upstream, route.alias, adapter);
+      const converted = isGeminiNative
+        ? geminiNative.geminiToAnthropicResponse(await geminiNative.parseGeminiResponse(upstream), route.alias)
+        : await convertJsonResponse(upstream, route.alias, adapter);
       // Required wire fields are placeholders only; the ledger retains unreported usage.
       json(res, 200, { ...converted, usage: { input_tokens: 0, output_tokens: 0, ...converted.usage } });
       finish({ status: 200, reported: converted.usage });
@@ -498,7 +666,7 @@ async function handleMessages(req, res, body, requestId, rawBody) {
   }
 }
 
-async function handleResponses(req, res, body, requestId, rawBody) {
+async function handleResponses(req, res, body, requestId, rawBody, action, search) {
   if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string' || !body.model.trim()) {
     return errorResponse(res, 400, 'Responses request requires model', 'invalid_request_error');
   }
@@ -509,11 +677,22 @@ async function handleResponses(req, res, body, requestId, rawBody) {
   const upstreamModel = targetFor(route);
   const profile = createRequestProfile(provider, upstreamModel, route.clientProfile, req.headers);
   const directResponses = provider.apiType === 'openai' && (profile.clientType === 'codex' || messagesTransportFor(provider, upstreamModel) === 'responses');
+  if (action && !directResponses) {
+    return errorResponse(res, 400, '此操作需要原生 OpenAI Responses 上游', 'invalid_request_error');
+  }
+  const inspectOverload = !action && directResponses && body.stream === true && provider.responsesOverloadRetry;
+  const isGeminiNative = provider.apiType === 'gemini-native';
   let internalBody;
   if (!directResponses) {
     try { internalBody = responses.responsesToAnthropic(body); } catch (e) { return errorResponse(res, 400, e.message, 'invalid_request_error'); }
   }
-  const upstreamProtocol = directResponses ? 'responses' : provider.apiType === 'anthropic' ? 'messages' : 'chat-completions';
+  const upstreamProtocol = directResponses
+    ? 'responses'
+    : provider.apiType === 'anthropic'
+      ? 'messages'
+      : isGeminiNative
+        ? 'gemini-native'
+        : 'chat-completions';
   const protocolAdapter = directResponses ? 'direct' : 'responses-to-' + upstreamProtocol;
   const usage = beginUsage({ requestId, route: route.alias, provider: provider.name, model: upstreamModel, clientType: profile.clientType, inputProtocol: 'responses', upstreamProtocol, adapter: protocolAdapter, ...capturePricing(provider.name, upstreamModel), estimatedInputTokens: directResponses ? Math.max(1, Math.ceil(rawBody.length / 4)) : estimateInputTokens(internalBody) });
   const internalRequest = directResponses ? undefined : { ...internalBody, model: upstreamModel };
@@ -528,33 +707,52 @@ async function handleResponses(req, res, body, requestId, rawBody) {
   const seriesChanged = outgoing !== (directResponses ? body : internalRequest);
   const adapted = seriesChanged ? ` · [${modelSeries(upstreamModel)} 适配]` : '';
   const mode = `${directResponses ? 'direct' : 'adapter'}${adapted}`;
-  requestLog(requestId, profile.clientType, `→ responses ${target} @${provider.name} · ${mode}`);
+  const operation = `responses${action}`;
+  requestLog(requestId, profile.clientType, `→ ${operation} ${target} @${provider.name} · ${mode}`);
   let acquired;
   let headersMs;
+  let attempts = 0;
+  let firstChunkMs;
   const finish = ({ status, mark = '←', label = String(status), usageStatus = status, reported, error, extra }) => {
     const item = finishUsage(usage, { status: usageStatus, usage: reported, error });
     const parts = [label, fmtMs(Date.now() - t0)];
     if (extra) parts.push(extra);
+    if (directResponses) {
+      parts.push(`尝试 ${attempts}`);
+      if (firstChunkMs !== undefined) parts.push(`首个数据块 ${fmtMs(firstChunkMs)}`);
+    }
     if (error) parts.push(summarizeError(error));
     if (item?.usageSource === 'reported') parts.push(usageText(item), costText(item));
     else if (mark === '←') parts.push(`用量未上报（估算输入 ${fmtCount(usage.estimatedInputTokens)}）`);
-    requestLog(requestId, profile.clientType, `${mark} responses ${target} · ${mode} · ${parts.join(' · ')}`);
+    requestLog(requestId, profile.clientType, `${mark} ${operation} ${target} · ${mode} · ${parts.join(' · ')}`);
   };
   try {
     const adapter = provider.apiType === 'gemini' ? gemini : openai;
     acquired = await withUpstream(provider, () => {
-      if (directResponses) return openai.callResponses(provider, outgoing, upstreamModel, ctx.signal, req.headers, profile, directRaw);
-      return provider.apiType === 'anthropic'
-        ? anthropic.callMessages(provider, outgoing, req.headers, ctx.signal, profile)
-        : adapter.callOpenAI(provider, outgoing, upstreamModel, ctx.signal, req.headers, profile);
+      attempts++;
+      if (directResponses) return openai.callResponses(provider, outgoing, upstreamModel, ctx.signal, req.headers, { action, search }, directRaw);
+      if (provider.apiType === 'anthropic') {
+        return anthropic.callMessages(provider, outgoing, req.headers, ctx.signal, profile);
+      }
+      if (isGeminiNative) {
+        return geminiNative.callGeminiFromAnthropic(provider, outgoing, upstreamModel, ctx.signal, req.headers);
+      }
+      return adapter.callOpenAI(provider, outgoing, upstreamModel, ctx.signal, req.headers, profile);
     }, {
       signal: ctx.signal,
-      onRetry: (attempt, why, ms) => requestLog(requestId, profile.clientType, `↻ responses ${target} · ${mode} · ${fmtMs(ms)} 后第 ${attempt} 次重试 · ${why}`),
+      probeResponse: inspectOverload
+        ? (upstream, retryRemainingMs) => probeResponsesOverload(upstream, Math.min(RESPONSES_PROBE_WINDOW_MS, retryRemainingMs))
+        : undefined,
+      retryWindowMs: inspectOverload ? RESPONSES_RETRY_WINDOW_MS : undefined,
+      capacityProbeKey: inspectOverload && provider.responsesCapacityProbeRetry ? upstreamModel : undefined,
+      onRetry: (attempt, why, ms) => requestLog(requestId, profile.clientType, `↻ ${operation} ${target} · ${mode} · ${fmtMs(ms)} 后第 ${attempt} 次重试 · ${why}`),
+      onWaitGiveUp: (attempt, why, ms) => requestLog(requestId, profile.clientType, `⇥ ${operation} ${target} · ${mode} · 不内联等待（上游建议 ${fmtMs(ms)}）· ${why}`),
     });
     headersMs = Date.now() - t0;
     const upstream = acquired.res;
     if (directResponses) {
-      const contentType = upstream.headers.get('content-type') ?? '';
+      ctx.signal.throwIfAborted();
+      const contentType = (upstream.headers.get('content-type') ?? '').toLowerCase();
       const monitor = createResponsesMonitor(contentType, (u) => recordStreamUsage(usage, u));
       const errorSample = upstream.ok ? undefined : createBodySample(64 * 1024);
       const responseHeaders = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
@@ -565,11 +763,12 @@ async function handleResponses(req, res, body, requestId, rawBody) {
       try {
         if (upstream.body) {
           await relayBody(upstream.body, res, ctx.signal, (chunk) => {
+            if (chunk.byteLength) firstChunkMs ??= Date.now() - t0;
             bytes += chunk.byteLength;
             monitor.push(chunk);
             errorSample?.push(chunk);
             if (monitor.terminal && !res.destroyed) terminalSent = true;
-          }, () => monitor.terminal);
+          }, () => monitor.done, () => monitor.terminal);
         } else res.end();
       } catch (e) {
         // Codex 读到 response.completed 就关连接，不等上游收尾（sub2api 实测晚 30~40ms 结束流）；
@@ -603,17 +802,37 @@ async function handleResponses(req, res, body, requestId, rawBody) {
     const contentType = upstream.headers.get('content-type') ?? 'application/json';
     if (body.stream) {
       let stream;
+      let streamError;
+      const onStreamError = (error) => { streamError = error; };
       if (provider.apiType === 'anthropic') {
         if (contentType.includes('event-stream')) {
-          stream = responses.anthropicToResponsesStream(upstream.body, route.alias, { onUsage: (u) => recordStreamUsage(usage, u) });
+          stream = responses.anthropicToResponsesStream(upstream.body, route.alias, {
+            onError: onStreamError,
+            onUsage: (u) => recordStreamUsage(usage, u),
+          });
         } else {
           const message = JSON.parse(await readResponseText(upstream));
           stream = responses.responsesJsonToStream(responses.anthropicToResponses(message, route.alias));
           recordStreamUsage(usage, message.usage);
         }
+      } else if (isGeminiNative) {
+        if (contentType.includes('event-stream')) {
+          const anthropicStream = geminiNative.geminiToAnthropicStream(upstream.body, route.alias, {
+            onError: onStreamError,
+            onUsage: (u) => recordStreamUsage(usage, u),
+          });
+          stream = responses.anthropicToResponsesStream(anthropicStream, route.alias, { onError: onStreamError });
+        } else {
+          const converted = geminiNative.geminiToAnthropicResponse(await geminiNative.parseGeminiResponse(upstream), route.alias);
+          recordStreamUsage(usage, converted.usage);
+          stream = responses.responsesJsonToStream(responses.anthropicToResponses(converted, route.alias));
+        }
       } else if (contentType.includes('event-stream')) {
-        const anthropicStream = openAIToAnthropicStream(upstream.body, route.alias, { onUsage: (u) => recordStreamUsage(usage, u) });
-        stream = responses.anthropicToResponsesStream(anthropicStream, route.alias, { onUsage: (u) => recordStreamUsage(usage, u) });
+        const anthropicStream = openAIToAnthropicStream(upstream.body, route.alias, {
+          onError: onStreamError,
+          onUsage: (u) => recordStreamUsage(usage, u),
+        });
+        stream = responses.anthropicToResponsesStream(anthropicStream, route.alias, { onError: onStreamError });
       } else {
         const converted = await convertJsonResponse(upstream, route.alias, adapter);
         recordStreamUsage(usage, converted.usage);
@@ -621,10 +840,12 @@ async function handleResponses(req, res, body, requestId, rawBody) {
       }
       res.writeHead(200, { ...responses.RESPONSES_SSE_HEADERS, 'x-request-id': requestId });
       const bytes = await relayBody(stream, res, ctx.signal);
-      finish({ status: 200, extra: `${fmtBytes(bytes)} · 首字节 ${fmtMs(headersMs)}` });
+      if (streamError) finish({ status: 200, mark: '✗', label: '200 流内错误', usageStatus: 502, error: streamError.message, extra: `${fmtBytes(bytes)} · 首字节 ${fmtMs(headersMs)}` });
+      else finish({ status: 200, extra: `${fmtBytes(bytes)} · 首字节 ${fmtMs(headersMs)}` });
     } else {
       let message;
       if (provider.apiType === 'anthropic') message = JSON.parse(await readResponseText(upstream));
+      else if (isGeminiNative) message = geminiNative.geminiToAnthropicResponse(await geminiNative.parseGeminiResponse(upstream), route.alias);
       else message = await convertJsonResponse(upstream, route.alias, adapter);
       const result = responses.anthropicToResponses(message, route.alias);
       json(res, 200, result);
@@ -642,6 +863,130 @@ async function handleResponses(req, res, body, requestId, rawBody) {
     const timeout = deadlineExpired || e.name === 'TimeoutError' || e.name === 'AbortError' || ['GATEWAY_CONNECT_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code);
     finish({ status: timeout ? 504 : 502, mark: '✗', label: timeout ? '504 上游超时' : '502 网关转发失败', error: `${failure.name}: ${failureMessage}` });
     errorResponse(res, timeout ? 504 : 502, `${timeout ? '上游超时' : '网关转发失败'} (${provider.name}): ${failureMessage}`, timeout ? 'timeout_error' : 'api_error', { 'x-should-retry': 'false' });
+  } finally {
+    await acquired?.res.body?.cancel().catch(() => {});
+    acquired?.release();
+    ctx.dispose();
+  }
+}
+
+async function handleGeminiNative(req, res, { model: requestedModel, action }, query, body, requestId, rawBody) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return geminiErrorResponse(res, 400, 'Gemini request body must be a JSON object');
+  }
+  const route = resolveRoute(requestedModel);
+  if (!route.provider) return geminiErrorResponse(res, 404, `模型 ${requestedModel} 没有匹配的 provider`);
+  const { provider } = route;
+  if (provider.apiType !== 'gemini-native') {
+    return geminiErrorResponse(res, 400, `模型 ${requestedModel} 路由到 ${provider.name} (apiType=${provider.apiType})，原生 Gemini 接口需要 apiType=gemini-native`);
+  }
+  if (provider.requireKey !== false && !provider.apiKey) {
+    return geminiErrorResponse(res, 503, `provider ${provider.name} 的密钥未配置，请填入密钥后重启网关`, { 'x-should-retry': 'false' });
+  }
+  const upstreamModel = targetFor(route);
+  const profile = createRequestProfile(provider, upstreamModel, route.clientProfile, req.headers);
+  const stream = action === 'streamGenerateContent';
+  // Preserve client's streaming wire format: only request SSE when the client asked for alt=sse.
+  const clientRequestedSse = stream && new URLSearchParams(query.startsWith('?') ? query.slice(1) : query).get('alt') === 'sse';
+  const outgoing = adaptGeminiNativeBodyForModelSeries(body, upstreamModel);
+  // 直通默认转发原始字节；只有系列适配改了内容才重新序列化
+  const directRaw = outgoing === body ? rawBody : JSON.stringify(outgoing);
+  const target = route.alias === upstreamModel ? route.alias : `${route.alias} ⇒ ${upstreamModel}`;
+  const adapted = outgoing === body ? '' : ` · [${modelSeries(upstreamModel)} 适配]`;
+  const mode = `direct${adapted}`;
+  const isCount = action === 'countTokens';
+  const usage = isCount ? null : beginUsage({
+    requestId,
+    route: route.alias,
+    provider: provider.name,
+    model: upstreamModel,
+    clientType: profile.clientType,
+    inputProtocol: 'gemini-native',
+    upstreamProtocol: 'gemini-native',
+    adapter: 'direct',
+    ...capturePricing(provider.name, upstreamModel),
+    estimatedInputTokens: Math.max(1, Math.ceil(rawBody.length / 4)),
+  });
+  const t0 = Date.now();
+  const ctx = requestContext(res, isCount ? Math.min(provider.requestTimeoutMs, 15000) : provider.requestTimeoutMs);
+  if (!isCount) {
+    requestLog(requestId, profile.clientType, `→ gemini ${target} @${provider.name} · ${mode} · ${stream ? '流式' : '非流式'} · 输入≈${fmtCount(usage.estimatedInputTokens)}`);
+  }
+  let acquired;
+  let attemptStarted;
+  let headersMs;
+  const finish = ({ status, mark = '←', label = String(status), usageStatus = status, reported, error, extra }) => {
+    if (isCount) return;
+    const item = finishUsage(usage, { status: usageStatus, usage: reported, error });
+    const total = Date.now() - t0;
+    const parts = [label, stream && headersMs !== undefined ? `首字节 ${fmtMs(headersMs)} · 共 ${fmtMs(total)}` : fmtMs(total)];
+    if (extra) parts.push(extra);
+    if (error) parts.push(summarizeError(error));
+    if (item?.usageSource === 'reported') parts.push(usageText(item), costText(item));
+    else if (mark === '←') parts.push(`用量未上报（估算输入 ${fmtCount(usage.estimatedInputTokens)}）`);
+    requestLog(requestId, profile.clientType, `${mark} gemini ${target} · ${mode} · ${parts.join(' · ')}`);
+  };
+  try {
+    acquired = await withUpstream(provider, () => {
+      attemptStarted = performance.now();
+      return geminiNative.callGeminiNativeRaw(provider, upstreamModel, action, directRaw, req.headers, ctx.signal, { stream: clientRequestedSse, query });
+    }, {
+      signal: ctx.signal,
+      onRetry: isCount ? undefined : (attempt, why, ms) => requestLog(requestId, profile.clientType, `↻ gemini ${target} · ${mode} · ${fmtMs(ms)} 后第 ${attempt} 次重试 · ${why}`),
+      onWaitGiveUp: isCount ? undefined : (attempt, why, ms) => requestLog(requestId, profile.clientType, `⇥ gemini ${target} · ${mode} · 不内联等待（上游建议 ${fmtMs(ms)}）· ${why}`),
+    });
+    headersMs = Date.now() - t0;
+    const upstream = acquired.res;
+    const contentType = upstream.headers.get('content-type') ?? 'application/json';
+    const responseHeaders = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
+    if (!upstream.ok && !isRetryableStatus(upstream.status) && upstream.status >= 500) {
+      responseHeaders['x-should-retry'] = 'false';
+    }
+    if (contentType.includes('event-stream')) responseHeaders['x-accel-buffering'] = 'no';
+    res.writeHead(upstream.status, responseHeaders);
+
+    if (!upstream.ok) {
+      const sample = createBodySample(64 * 1024);
+      const bytes = upstream.body
+        ? await relayBody(upstream.body, res, ctx.signal, sample.push)
+        : (res.end(), 0);
+      finish({ status: upstream.status, mark: '✗', label: `上游 ${upstream.status}`, error: summarizeError(sample.text(), 800), extra: fmtBytes(bytes) });
+      return;
+    }
+
+    const monitor = isCount ? null : createGeminiNativeMonitor(contentType, (u) => recordStreamUsage(usage, u));
+    const bytes = upstream.body
+      ? await relayBody(upstream.body, res, ctx.signal, monitor ? (chunk) => monitor.push(chunk) : undefined)
+      : (res.end(), 0);
+    monitor?.end();
+    if (monitor?.error) {
+      finish({ status: upstream.status, mark: '✗', label: `${upstream.status} 流内错误`, usageStatus: 502, error: monitor.error, extra: fmtBytes(bytes) });
+    } else if (stream && contentType.includes('event-stream') && bytes === 0) {
+      finish({ status: upstream.status, mark: '⚠', label: `${upstream.status} 空流`, usageStatus: 502, error: '上游 Gemini 返回空流', extra: fmtBytes(bytes) });
+    } else if (stream && contentType.includes('event-stream') && !monitor?.finished) {
+      finish({ status: upstream.status, mark: '⚠', label: `${upstream.status} 流未收尾`, usageStatus: 502, error: '上游 Gemini SSE 未返回 finishReason 就结束了', extra: fmtBytes(bytes) });
+    } else {
+      finish({ status: upstream.status, extra: fmtBytes(bytes) });
+    }
+  } catch (e) {
+    if (ctx.client.signal.aborted) {
+      finish({ status: 499, mark: '⊘', error: '客户端断开' });
+      return;
+    }
+    const code = networkErrorCode(e);
+    const deadlineExpired = ctx.signal.aborted && ctx.signal.reason?.name === 'TimeoutError';
+    const failure = deadlineExpired ? ctx.signal.reason : e;
+    const failureMessage = formatErrorMessage(failure);
+    const phase = e.upstreamPhase ?? (acquired ? 'response-body' : 'unknown');
+    const elapsedMs = e.upstreamElapsedMs ?? (acquired && Number.isFinite(attemptStarted) ? Math.round(performance.now() - attemptStarted) : undefined);
+    const transport = e.upstreamTransport ?? (acquired ? (provider.proxy ? 'proxy' : 'direct') : undefined);
+    const detail = `${failureMessage}${code ? ` (${code})` : ''} [${phase}]${Number.isFinite(elapsedMs) ? ` ${elapsedMs}ms` : ''}${transport ? ` via ${transport}` : ''}`;
+    const timeout = deadlineExpired || e.name === 'TimeoutError' || e.name === 'AbortError' || ['GATEWAY_CONNECT_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code);
+    finish({ status: timeout ? 504 : 502, mark: '✗', label: timeout ? '504 上游超时' : '502 网关转发失败', error: `${failure.name}: ${detail}` });
+    const headers = { 'x-upstream-phase': phase };
+    if (Number.isFinite(elapsedMs)) headers['x-upstream-elapsed-ms'] = String(elapsedMs);
+    if (ctx.signal.aborted || !isSafeToRetryNetworkError(e)) headers['x-should-retry'] = 'false';
+    geminiErrorResponse(res, timeout ? 504 : 502, `${timeout ? '上游超时' : '网关转发失败'} (${provider.name}): ${detail}`, headers);
   } finally {
     await acquired?.res.body?.cancel().catch(() => {});
     acquired?.release();
@@ -677,7 +1022,8 @@ async function countTokens(req, res, body, rawBody) {
 }
 async function routeRequest(req, res) {
   const cfg = currentConfig();
-  const path = new URL(req.url, 'http://localhost').pathname.replace(/\/+$/, '') || '/';
+  const parsedUrl = new URL(req.url, 'http://localhost');
+  const path = parsedUrl.pathname.replace(/\/+$/, '') || '/';
   if (shuttingDown) {
     if (req.method === 'GET' && path === '/health') {
       return json(res, 503, { status: 'shutting_down' }, { connection: 'close', 'retry-after': '2' });
@@ -715,7 +1061,11 @@ async function routeRequest(req, res) {
       return json(res, 200, { ...runtimePricing.reload(body.expectedRevision), instanceId });
     } catch (error) { return errorResponse(res, error.statusCode ?? error.status ?? 400, error.message, 'invalid_request_error', { connection: 'close' }); }
   }
-  if (!checkClientAuth(req)) return errorResponse(res, 401, '网关鉴权失败：客户端 token 不匹配', 'authentication_error');
+  if (!checkClientAuth(req)) {
+    return isGeminiNativePath(path)
+      ? geminiErrorResponse(res, 401, '网关鉴权失败：客户端 token 不匹配')
+      : errorResponse(res, 401, '网关鉴权失败：客户端 token 不匹配', 'authentication_error');
+  }
   if (req.method === 'GET' && path === '/v1/pricing-status') return json(res, 200, { ...runtimePricing.status(), instanceId });
   if (req.method === 'GET' && path === '/v1/gate-stats') return json(res, 200, gateStats());
   if (req.method === 'GET' && (path === '/v1/usage' || path === '/v1/token-stats')) return json(res, 200, usageStats({ activeRequests: activeHttpRequests }));
@@ -723,16 +1073,48 @@ async function routeRequest(req, res) {
     const data = [...cfg.routes].map(([alias, target]) => ({ id: alias, type: 'model', display_name: `${alias} (${target.provider}${target.model ? ` -> ${target.model}` : ''})`, created_at: new Date(startedAt).toISOString() }));
     return json(res, 200, { data, first_id: data[0]?.id ?? null, has_more: false, last_id: data.at(-1)?.id ?? null });
   }
-  if (req.method === 'POST' && ['/v1/messages', '/v1/messages/count_tokens', '/v1/responses'].includes(path)) {
-    let raw;
-    try { raw = await readBody(req); } catch (e) { return errorResponse(res, e.status ?? 400, e.message, e.status === 413 ? 'request_too_large' : 'invalid_request_error', { connection: 'close' }); }
-    let body;
-    try { body = JSON.parse(raw); } catch { return errorResponse(res, 400, '请求体不是合法 JSON', 'invalid_request_error'); }
-    if (path === '/v1/responses') {
-      return handleResponses(req, res, body, res.requestId, raw);
+  if (req.method === 'GET' && (path === '/v1beta/models' || path === '/v1alpha/models')) {
+    const models = [...cfg.routes].map(([alias, target]) => ({
+      name: `models/${alias}`,
+      displayName: `${alias} (${target.provider}${target.model ? ` -> ${target.model}` : ''})`,
+      supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens'],
+    }));
+    return json(res, 200, { models });
+  }
+  if (req.method === 'GET') {
+    const modelAlias = parseGeminiNativeModelGetRoute(path);
+    if (modelAlias) {
+      const route = resolveRoute(modelAlias);
+      if (!route.provider) return geminiErrorResponse(res, 404, `模型 ${modelAlias} 没有匹配的 provider`);
+      const target = targetFor(route);
+      return json(res, 200, {
+        name: `models/${modelAlias}`,
+        displayName: `${modelAlias} (${route.provider.name}${target && target !== modelAlias ? ` -> ${target}` : ''})`,
+        supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens'],
+      });
     }
-    if (!validBody(body)) return errorResponse(res, 400, '请求体必须含非空 model 和有效 messages；stream/max_tokens/tools 类型必须正确', 'invalid_request_error');
-    return path.endsWith('/count_tokens') ? countTokens(req, res, body, raw) : handleMessages(req, res, body, res.requestId, raw);
+  }
+  if (req.method === 'POST') {
+    const geminiRoute = parseGeminiNativeRoute(path);
+    if (geminiRoute) {
+      let raw;
+      try { raw = await readBody(req); } catch (e) { return geminiErrorResponse(res, e.status ?? 400, e.message, { connection: 'close' }); }
+      let body;
+      try { body = JSON.parse(raw); } catch { return geminiErrorResponse(res, 400, '请求体不是合法 JSON'); }
+      return handleGeminiNative(req, res, geminiRoute, parsedUrl.search, body, res.requestId, raw);
+    }
+    const responsesPath = /^\/v1\/responses(\/(?:compact|input_tokens))?$/.exec(path);
+    if (responsesPath || ['/v1/messages', '/v1/messages/count_tokens'].includes(path)) {
+      let raw;
+      try { raw = responsesPath ? await readResponsesBody(req) : await readBody(req); } catch (e) { return errorResponse(res, e.status ?? 400, e.message, e.status === 413 ? 'request_too_large' : 'invalid_request_error', { connection: 'close' }); }
+      let body;
+      try { body = JSON.parse(raw); } catch { return errorResponse(res, 400, '请求体不是合法 JSON', 'invalid_request_error'); }
+      if (responsesPath) {
+        return handleResponses(req, res, body, res.requestId, raw, responsesPath[1] || '', parsedUrl.search);
+      }
+      if (!validBody(body)) return errorResponse(res, 400, '请求体必须含非空 model 和有效 messages；stream/max_tokens/tools 类型必须正确', 'invalid_request_error');
+      return path.endsWith('/count_tokens') ? countTokens(req, res, body, raw) : handleMessages(req, res, body, res.requestId, raw);
+    }
   }
   return errorResponse(res, 404, `网关不支持的路由: ${req.method} ${path}`, 'not_found_error');
 }

@@ -21,6 +21,8 @@ Environment=GATEWAY_PORT=4000
 Environment=GATEWAY_WEB_PORT=48731
 Environment=GATEWAY_USAGE_DIR=/opt/slizm-gateway/logs
 Environment=GATEWAY_MANAGED_BY=systemd
+# 请求日志页读取固定的 slizm-gateway.service journald unit；其他部署可删除此行恢复文件模式。
+Environment=GATEWAY_ADMIN_LOG_SOURCE=journald
 
 Restart=always
 RestartSec=3

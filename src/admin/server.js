@@ -1,11 +1,12 @@
 // Local Web Admin Backend for Slizm Gateway
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, renameSync, chmodSync, statSync, truncateSync } from 'node:fs';
-import { join, resolve, dirname, basename } from 'node:path';
+import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, renameSync, chmodSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ROOT, env, loadConfig, redact } from '../config.js';
-import { buildOverview, buildSwitchboardLive, readLogTail } from './data.js';
+import { buildOverview, buildSwitchboardLive } from './data.js';
+import { clearAdminLogs, readAdminLogs, resolveAdminLogSource } from './logs.js';
 import { getSanitizedSettings, saveSettings } from './settings.js';
 import { reloadGatewayPricing } from '../runtime-pricing.js';
 import { createSubagentStore } from './subagents.js';
@@ -103,6 +104,9 @@ export function createAdminServer(options = {}) {
   const publicDir = options.publicDir ?? join(ROOT, 'src', 'admin', 'public');
   const configPath = options.configPath ?? env('GATEWAY_CONFIG', join(ROOT, 'providers.json'));
   const logDir = options.logDir !== undefined ? options.logDir : join(ROOT, 'logs');
+  const logSource = resolveAdminLogSource(options.logSource ?? env('GATEWAY_ADMIN_LOG_SOURCE', 'file'));
+  const logReader = options.readAdminLogs ?? readAdminLogs;
+  const logClearer = options.clearAdminLogs ?? clearAdminLogs;
   const ledgerDir = options.ledgerDir !== undefined ? options.ledgerDir : (env('GATEWAY_USAGE_DIR') ? (/^(0|off|false|no)$/i.test(env('GATEWAY_USAGE_DIR')) ? null : env('GATEWAY_USAGE_DIR')) : join(ROOT, 'logs'));
   const backupDir = options.backupDir ?? join(logDir, 'config-backups');
   const cookieTtlMs = options.cookieTtlMs ?? (12 * 3600 * 1000);
@@ -350,39 +354,27 @@ export function createAdminServer(options = {}) {
         const q = (parsedUrl.searchParams.get('q') || '').toLowerCase();
         const errorsOnly = parsedUrl.searchParams.get('errors') === '1';
 
-        const logFile = join(logDir, `gateway.${source}.log`);
-        const { lines: tailLines, truncated } = readLogTail(logFile, 512 * 1024);
-
-        let filtered = tailLines;
-        if (q) {
-          filtered = filtered.filter((line) => line.toLowerCase().includes(q));
+        try {
+          const result = await logReader({
+            source,
+            limit,
+            q,
+            errorsOnly,
+            logSource,
+            logDir,
+            journald: options.journald,
+          });
+          return jsonResponse(res, 200, { ...result, logSource });
+        } catch (err) {
+          return errorResponse(res, err.statusCode || 502, `Failed to read logs: ${err.message}`);
         }
-        if (errorsOnly) {
-          filtered = filtered.filter((line) =>
-            /[✗⚠]|\berror\b|\bfailed\b|\bexception\b|\b[45]\d{2}\b/i.test(line)
-          );
-        }
-
-        const resultLines = filtered.slice(-limit);
-        return jsonResponse(res, 200, {
-          lines: resultLines,
-          truncated,
-        });
       }
 
       if (req.method === 'POST' && pathname === '/api/logs/clear') {
         try {
-          const files = ['gateway.out.log', 'gateway.err.log'].map((name) => join(logDir, name));
-          const cleared = [];
-          for (const file of files) {
-            if (!existsSync(file)) continue;
-            const bytes = statSync(file).size;
-            truncateSync(file, 0);
-            cleared.push({ file: basename(file), bytes });
-          }
-          return jsonResponse(res, 200, { ok: true, cleared });
+          return jsonResponse(res, 200, logClearer({ logSource, logDir }));
         } catch (err) {
-          return errorResponse(res, 500, `Failed to clear logs: ${err.message}`);
+          return errorResponse(res, err.statusCode || 500, `Failed to clear logs: ${err.message}`);
         }
       }
 

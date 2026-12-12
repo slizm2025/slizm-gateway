@@ -415,6 +415,7 @@ export function configuredSwitchboard(cfg, providerFilter) {
   const addPlans = (route, name, model, provider) => {
     const transport = messagesTransportFor(provider, model);
     const messagesOutput = provider.apiType === 'anthropic' ? 'messages'
+      : provider.apiType === 'gemini-native' ? 'gemini-native'
       : provider.apiType === 'openai' && transport === 'responses' ? 'responses' : 'chat-completions';
     const outputs = provider.apiType === 'openai'
       ? transport === 'responses' ? ['responses'] : ['responses', 'chat-completions']
@@ -426,6 +427,9 @@ export function configuredSwitchboard(cfg, providerFilter) {
     add('messages', messagesOutput);
     // OpenAI Codex clients use native Responses; other clients use the configured adapter.
     outputs.forEach((output) => add('responses', output));
+    if (provider.apiType === 'gemini-native') {
+      add('gemini-native', 'gemini-native');
+    }
   };
   const routes = new Map(cfg?.routes ?? []);
   for (const [name, provider] of cfg?.providers ?? []) {

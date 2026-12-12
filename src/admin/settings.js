@@ -158,7 +158,7 @@ export function saveSettings(newSettings, options = {}) {
 
     merged.name = name;
     if (pInput.apiType !== undefined) {
-      if (!['anthropic', 'openai', 'gemini'].includes(pInput.apiType)) {
+      if (!['anthropic', 'openai', 'gemini', 'gemini-native'].includes(pInput.apiType)) {
         throw new Error(`provider [${name}] 的 apiType 无效: ${pInput.apiType}`);
       }
       merged.apiType = pInput.apiType;

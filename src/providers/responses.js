@@ -45,8 +45,23 @@ function parseArguments(value) {
   }
 }
 
+function appendAssistantBlock(messages, block) {
+  const prev = messages.at(-1);
+  if (prev?.role === 'assistant') {
+    if (Array.isArray(prev.content)) prev.content.push(block);
+    else prev.content = [...(prev.content ? [{ type: 'text', text: prev.content }] : []), block];
+    return;
+  }
+  messages.push({ role: 'assistant', content: [block] });
+}
+
 function appendMessage(messages, role, content) {
   const parts = inputParts(content);
+  if (role === 'assistant') {
+    if (!parts.length) return;
+    for (const part of parts) appendAssistantBlock(messages, part);
+    return;
+  }
   if (parts.length || role === 'user') messages.push({ role, content: parts.length ? parts : '' });
 }
 
@@ -63,7 +78,9 @@ export function responsesToAnthropic(body) {
     if (!previous) throw new Error(`Unknown previous_response_id: ${body.previous_response_id}`);
     for (const item of previous.output ?? []) {
       if (item.type === 'message') appendMessage(messages, 'assistant', item.content);
-      else if (item.type === 'function_call') messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: item.call_id ?? item.id, name: item.name, input: parseArguments(item.arguments) }] });
+      else if (item.type === 'function_call') {
+        appendAssistantBlock(messages, { type: 'tool_use', id: item.call_id ?? item.id, name: item.name, input: parseArguments(item.arguments) });
+      }
     }
   }
 
@@ -75,11 +92,14 @@ export function responsesToAnthropic(body) {
       if (item.type === 'message' || item.role) {
         appendMessage(messages, item.role === 'assistant' ? 'assistant' : item.role === 'system' || item.role === 'developer' ? 'system' : 'user', item.content);
       } else if (item.type === 'function_call') {
-        messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: item.call_id ?? item.id ?? randomUUID(), name: item.name, input: parseArguments(item.arguments) }] });
+        appendAssistantBlock(messages, { type: 'tool_use', id: item.call_id ?? item.id ?? randomUUID(), name: item.name, input: parseArguments(item.arguments) });
       } else if (item.type === 'function_call_output') {
         messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: item.call_id, content: String(item.output ?? '') }] });
       } else if (item.type === 'input_text') {
         appendMessage(messages, 'user', [item]);
+      } else if (item.type === 'reasoning') {
+        const summary = Array.isArray(item.summary) ? item.summary.map((part) => part?.text ?? '').filter(Boolean).join('\n') : '';
+        if (summary) appendAssistantBlock(messages, { type: 'thinking', thinking: summary, signature: '' });
       } else {
         throw new Error(`Unsupported Responses input item type: ${item.type ?? '(missing)'}`);
       }
@@ -99,12 +119,17 @@ export function responsesToAnthropic(body) {
       : choice?.type === 'function' ? { type: 'tool', name: choice.name }
         : undefined;
 
+  const reasoningEffort = typeof body.reasoning?.effort === 'string' && body.reasoning.effort.trim()
+    ? body.reasoning.effort.trim()
+    : undefined;
+
   return {
     model: body.model,
     ...(system ? { system } : {}),
     messages,
     ...(tools?.length ? { tools } : {}),
     ...(tool_choice ? { tool_choice } : {}),
+    ...(reasoningEffort ? { thinking: { type: 'enabled', effort: reasoningEffort } } : {}),
     max_tokens: body.max_output_tokens ?? body.max_tokens ?? 4096,
     stream: Boolean(body.stream),
     ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
@@ -280,6 +305,12 @@ export function anthropicToResponsesStream(upstreamBody, requestedModel, options
         try { options.onUsage?.(event.usage); } catch { /* Usage reporting must not affect the stream. */ }
         continue;
       }
+      if (event.type === 'error') {
+        const message = event.error?.message ?? 'upstream stream error';
+        try { options.onError?.(new Error(message)); } catch { /* Logging must not prevent the error response. */ }
+        yield emit('error', { type: 'error', error: { type: 'server_error', message } });
+        return;
+      }
       if (event.type === 'message_stop') continue;
     }
     const response = anthropicToResponses(state.message, requestedModel, responseId);
@@ -293,6 +324,7 @@ export function anthropicToResponsesStream(upstreamBody, requestedModel, options
         const next = await iterator.next();
         if (next.done) controller.close(); else controller.enqueue(next.value);
       } catch (error) {
+        try { options.onError?.(error); } catch { /* Logging must not prevent the error response. */ }
         controller.enqueue(emit('error', { type: 'error', error: { type: 'server_error', message: error.message } }));
         controller.close();
       }

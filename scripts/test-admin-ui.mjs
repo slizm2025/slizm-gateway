@@ -85,6 +85,13 @@ function findByClass(node, className) {
   return null;
 }
 
+function findAllByClass(node, className, found = []) {
+  if (!node) return found;
+  if (String(node.className || "").split(/\s+/).includes(className)) found.push(node);
+  for (const child of node.children || []) findAllByClass(child, className, found);
+  return found;
+}
+
 function findContainerWithClass(node, className) {
   if (!node) return null;
   if ((node.children || []).length >= 6 && (node.children || []).some((child) => findByClass(child, className))) return node;
@@ -207,6 +214,26 @@ test('a plain page URL establishes a same-origin session before loading data', a
   assert.equal(calls[0].options.headers['Content-Type'], 'application/json');
   assert.equal(calls[0].options.headers.Authorization, undefined);
   assert.ok(calls.slice(1).some(({ url }) => url.startsWith('/api/overview')));
+});
+
+test('routing toggle persists and recent search matches the full ID and status', async () => {
+  const get = await renderPage({ ok: true, json: async () => ({
+    gateway: { online: true }, total: {},
+    recent: [{ requestId: 'alpha-12345678', status: 200 }, { requestId: 'beta-12345678', status: 502 }],
+  }) });
+  for (const open of [false, true]) {
+    get('routing').open = open;
+    get('routing').listeners.get('toggle')();
+    assert.equal(get.preferences.get('gateway-admin-routing'), open ? 'open' : 'closed');
+  }
+  const search = get('recent-search');
+  for (const [query, expected] of [['ALPHA', 'alpha-12345678'], ['502', 'beta-12345678']]) {
+    search.value = query;
+    search.listeners.get('input')();
+    const rows = get.document.querySelector('#table-recent tbody').children;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].children[1].title, expected);
+  }
 });
 
 test('overview renders online status and gates restart while requests are active', async () => {
@@ -674,8 +701,8 @@ test('configured adapters retain DOM identity and order through idle, concurrent
   const disclosure = findByClass(nodes[0], 'sb-adapter-head');
   assert.equal(disclosure.getAttribute('aria-expanded'), 'false');
   const paths = findByClass(nodes[0], 'sb-paths').children;
-  assert.equal(paths.length, 3, 'Messages supports three output protocols');
-  assert.equal(paths.filter((path) => path.className.includes('is-configured-only')).length, 2);
+  assert.equal(paths.length, 4, 'Messages supports four output protocols');
+  assert.equal(paths.filter((path) => path.className.includes('is-configured-only')).length, 3);
   disclosure.listeners.get('click')();
   assert.equal(disclosure.getAttribute('aria-expanded'), 'true');
   assert.match(nodes[0].className, /is-open/);
@@ -966,7 +993,7 @@ test('log follow highlights only newly arrived lines in the current filter', asy
   let lines = ['first', 'second'];
   const get = await renderPage(async (url) => ({
     ok: true, status: 200,
-    json: async () => url.startsWith('/api/logs') ? { lines, truncated: false } :
+    json: async () => url.startsWith('/api/logs') ? { lines, truncated: false, logSource: 'file' } :
       { gateway: { online: true }, total: {}, providerNames: [], trend: [], inflight: [], providers: [], models: [], recent: [] },
   }));
   get('tab-logs').listeners.get('click')();
@@ -1014,6 +1041,44 @@ test('request log uses semantic colors without changing its text or interpreting
   assert.match(rows[4].className, /log-line-cancel/);
   assert.equal(rows[5].className, 'log-line log-line-system');
   assert.equal(rows[2].children.some((child) => child.tagName === 'IMG'), false);
+});
+
+test('journald log view uses one merged stream and disables file-only clearing', async () => {
+  const logRequests = [];
+  const get = await renderPage(async (url) => {
+    if (url.startsWith('/api/logs')) logRequests.push(url);
+    return {
+      ok: true, status: 200,
+      json: async () => url.startsWith('/api/logs')
+        ? { lines: ['stdout line', 'stderr line'], truncated: false, logSource: 'journald' }
+        : { gateway: { online: true }, total: {}, providerNames: [], trend: [], inflight: [], providers: [], models: [], recent: [] },
+    };
+  });
+  get('tab-logs').listeners.get('click')();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(get('logs-source-label').classList.contains('hidden'), true);
+  assert.equal(get('logs-source').classList.contains('hidden'), true);
+  assert.equal(get('logs-source-journald').classList.contains('hidden'), false);
+  assert.equal(get('btn-clear-logs').disabled, true);
+  assert.equal(get('btn-clear-logs')['aria-disabled'], 'true');
+  assert.match(get('btn-clear-logs').title, /journald/);
+  assert.match(get('logs-errors-label').title, /PRIORITY <= 3/);
+  assert.match(get('logs-errors-label').title, /错误标志/);
+  assert.match(get('logs-errors-toggle').title, /PRIORITY <= 3/);
+  assert.deepEqual(get('logs-terminal').children.map(renderedText), ['stdout line', 'stderr line']);
+
+  const initialRequest = new URL(logRequests.at(-1), 'http://localhost');
+  assert.equal(initialRequest.searchParams.get('errors'), '0');
+  get('logs-errors-toggle').checked = true;
+  get('logs-errors-toggle').listeners.get('change')({ target: get('logs-errors-toggle') });
+  await new Promise((resolve) => setImmediate(resolve));
+  const filteredRequest = new URL(logRequests.at(-1), 'http://localhost');
+  assert.equal(filteredRequest.searchParams.get('source'), 'journald');
+  assert.equal(filteredRequest.searchParams.get('errors'), '1');
+
+  get('btn-clear-logs').listeners.get('click')();
+  assert.equal(get('modal-clear-logs').classList.contains('hidden'), true);
 });
 
 test('settings are read-only by default, edit only on demand, cancel dirty changes and save', async () => {
@@ -1202,8 +1267,8 @@ test('settings items can be edited or added in place and the editor jumps to the
   assert.equal(get('settings-editor').classList.contains('hidden'), false);
   let rows = get('routes-tbody').children;
   assert.equal(rows.length, 2);
-  assert.equal(rows[1].classList.contains('is-flash'), true);
-  assert.equal(rows[0].classList.contains('is-flash'), false);
+  assert.equal(rows[0].classList.contains('is-flash'), true, 'route:1 resolves to fast after alphabetical display sorting');
+  assert.equal(rows[1].classList.contains('is-flash'), false);
   assert.equal(get('settings-dirty-text').textContent, '尚未修改');
 
   // 分区末尾的“添加路由”：新行追加并获得焦点
@@ -1222,8 +1287,8 @@ test('settings items can be edited or added in place and the editor jumps to the
   get('settings-filter').value = 'fast';
   get('settings-filter').listeners.get('input')({ stopPropagation() {} });
   rows = get('routes-tbody').children;
-  assert.equal(rows[0].classList.contains('is-filtered-out'), true);
-  assert.equal(rows[1].classList.contains('is-filtered-out'), false);
+  assert.equal(rows[0].classList.contains('is-filtered-out'), false);
+  assert.equal(rows[1].classList.contains('is-filtered-out'), true);
 
   // 界面状态字段（如展开状态 _open）不会提交到服务端
   const alias = rows[2].children[0].children[0];
@@ -1241,6 +1306,93 @@ test('settings items can be edited or added in place and the editor jumps to the
   assert.ok(body.providers.every((provider) => Object.keys(provider).every((key) => !key.startsWith('_'))));
 });
 
+test('settings sort named entries for display without changing edit targets or submitted order', async () => {
+  let body = null;
+  const price = (input) => ({ input, output: input, cacheRead: input, cacheWrite: input });
+  const settings = {
+    revision: 1, logRequests: false, defaultRoute: 'zeta',
+    providers: [
+      {
+        name: 'zeta', apiType: 'openai', baseUrl: 'https://zeta.example', hasApiKey: true,
+        models: { zulu: 'upstream-zulu', alpha: 'upstream-alpha' },
+        priceMultipliers: { zulu: price(2), alpha: price(3) },
+      },
+      { name: 'Alpha', apiType: 'openai', baseUrl: 'https://alpha.example', hasApiKey: true, models: {} },
+      { name: 'beta', apiType: 'openai', baseUrl: 'https://beta.example', hasApiKey: true, models: {} },
+    ],
+    routes: [
+      { alias: 'zeta', provider: 'zeta', model: 'zulu', clientProfile: 'auto' },
+      { alias: 'Alpha', provider: 'Alpha', model: 'alpha', clientProfile: 'auto' },
+      { alias: 'beta', provider: 'beta', model: 'beta', clientProfile: 'auto' },
+    ],
+    pricing: { zeta: price(1), Alpha: price(2), beta: price(3) },
+  };
+  const get = await renderPage(async (url, options = {}) => ({
+    ok: true, status: 200,
+    json: async () => {
+      if (url === '/api/settings' && options.method === 'PUT') {
+        body = JSON.parse(options.body);
+        return { revision: 2 };
+      }
+      return url === '/api/settings' ? settings :
+        { gateway: { online: true }, total: {}, providerNames: [], trend: [], inflight: [], providers: [], models: [], recent: [] };
+    },
+  }));
+  get('tab-settings').listeners.get('click')();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const providerDetails = get('settings-providers-readonly').children;
+  assert.deepEqual(providerDetails.map((node) => findByClass(node, 'settings-provider-name').textContent), ['Alpha', 'beta', 'zeta']);
+  const zetaDetails = providerDetails.find((node) => findByClass(node, 'settings-provider-name').textContent === 'zeta');
+  const zetaMappings = findAllByClass(zetaDetails, 'settings-model-mapping');
+  assert.deepEqual(zetaMappings[0].children.slice(1).map((pair) => pair.children[0].textContent), ['alpha', 'zulu']);
+  assert.deepEqual(zetaMappings[1].children.slice(1).map((pair) => pair.children[0].textContent), ['alpha', 'zulu']);
+
+  const routeRows = get('settings-routes-readonly').children;
+  assert.deepEqual(routeRows.map((row) => row.children[0].textContent), ['Alpha', 'beta', 'zeta']);
+  const pricingRows = get('settings-pricing-readonly').children;
+  assert.deepEqual(pricingRows.map((row) => row.children[0].textContent), ['Alpha', 'beta', 'zeta']);
+
+  const alphaDetails = providerDetails[0];
+  const alphaProviderButton = findByClass(alphaDetails, 'settings-open-btn');
+  const alphaRouteButton = findByClass(routeRows[0], 'settings-open-btn');
+  const alphaPricingButton = findByClass(pricingRows[0], 'settings-open-btn');
+  assert.equal(alphaProviderButton.getAttribute('data-settings-open'), 'provider:1');
+  assert.equal(alphaRouteButton.getAttribute('data-settings-open'), 'route:1');
+  assert.equal(alphaPricingButton.getAttribute('data-settings-open'), 'pricing:1');
+
+  get('settings-readonly').listeners.get('click')({
+    target: { closest: () => alphaProviderButton }, preventDefault() {},
+  });
+  const editorCards = get('providers-list').children;
+  assert.deepEqual(editorCards.map((card) => findByClass(card, 'provider-title').textContent), ['Alpha', 'beta', 'zeta']);
+  assert.match(editorCards[0].className, /is-open/);
+  assert.doesNotMatch(editorCards[1].className, /is-open/);
+  const zetaEditorCard = editorCards.find((card) => findByClass(card, 'provider-title').textContent === 'zeta');
+  assert.deepEqual(Object.keys(JSON.parse(findByClass(zetaEditorCard, 'form-textarea').value)), ['alpha', 'zulu']);
+  assert.deepEqual(get('routes-tbody').children.map((row) => row.children[0].children[0].value), ['Alpha', 'beta', 'zeta']);
+  assert.deepEqual(get('pricing-tbody').children.map((row) => row.children[0].children[0].value), ['Alpha', 'beta', 'zeta']);
+
+  editorCards.forEach((card) => card.classList.remove('is-flash'));
+  get('settings-filter').value = 'beta';
+  get('settings-filter').listeners.get('input')({ stopPropagation() {} });
+  get('settings-filter').listeners.get('keydown')({ key: 'Enter', preventDefault() {} });
+  assert.equal(editorCards.find((card) => findByClass(card, 'provider-title').textContent === 'beta').classList.contains('is-flash'), true);
+  assert.equal(editorCards.find((card) => findByClass(card, 'provider-title').textContent === 'Alpha').classList.contains('is-flash'), false);
+  get('settings-filter').value = '';
+  get('settings-filter').listeners.get('input')({ stopPropagation() {} });
+
+  get('btn-save-settings').listeners.get('click')();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(body, '保存时提交了设置');
+  assert.deepEqual(body.providers.map((provider) => provider.name), ['zeta', 'Alpha', 'beta']);
+  assert.deepEqual(body.routes.map((route) => route.alias), ['zeta', 'Alpha', 'beta']);
+  assert.deepEqual(Object.keys(body.pricing), ['zeta', 'Alpha', 'beta']);
+  assert.deepEqual(Object.keys(body.providers[0].models), ['zulu', 'alpha']);
+  assert.deepEqual(Object.keys(body.providers[0].priceMultipliers), ['zulu', 'alpha']);
+});
+
 
 test('clear logs button confirms then POSTs /api/logs/clear and refreshes', async () => {
   let cleared = false;
@@ -1252,13 +1404,16 @@ test('clear logs button confirms then POSTs /api/logs/clear and refreshes', asyn
     }
     if (String(url).startsWith('/api/logs')) {
       fetchedLogs = true;
-      return { ok: true, status: 200, json: async () => ({ lines: [], truncated: false }) };
+      return { ok: true, status: 200, json: async () => ({ lines: [], truncated: false, logSource: 'file' }) };
     }
     return { ok: true, status: 200, json: async () => ({ gateway: { online: true }, total: {}, providerNames: [], trend: [], inflight: [], providers: [], models: [], recent: [] }) };
   });
 
   get('tab-logs').listeners.get('click')();
   await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(get('btn-clear-logs').disabled, false);
+  assert.equal(get('logs-source').classList.contains('hidden'), false);
+  assert.equal(get('logs-source-journald').classList.contains('hidden'), true);
   get('btn-clear-logs').listeners.get('click')();
   assert.equal(get('modal-clear-logs').classList.contains('hidden'), false);
 
