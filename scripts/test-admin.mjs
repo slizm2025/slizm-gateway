@@ -1435,6 +1435,8 @@ test('messagesTransport auto default does not trigger a false restart flag', () 
 test('Active admin session renews slidingly before expiry', async (t) => {
   const fixture = await createFixture();
   t.after(async () => { await fixture.cleanup(); });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
 
   const server = createAdminServer({
     configPath: fixture.configPath,
@@ -1456,8 +1458,8 @@ test('Active admin session renews slidingly before expiry', async (t) => {
   assert.equal(sessionRes.status, 200);
   const cookie = (sessionRes.headers['set-cookie']?.[0] || sessionRes.headers['set-cookie']).split(';')[0];
 
-  // Wait past half TTL (140ms > 120ms), then make an authenticated request to trigger sliding renewal.
-  await new Promise((r) => setTimeout(r, 140));
+  // Cross half the TTL without depending on real HTTP scheduling delays.
+  now += 140;
   const mid = await requestHttp({
     host: '127.0.0.1', port, path: '/api/settings',
     headers: { Host: '127.0.0.1:' + port, Origin: origin, Cookie: cookie },
@@ -1465,8 +1467,8 @@ test('Active admin session renews slidingly before expiry', async (t) => {
   assert.equal(mid.status, 200);
   assert.ok(mid.headers['set-cookie'], 'active session past half TTL should receive a refreshed cookie');
 
-  // Wait another 140ms (280ms total > original 240ms TTL) — session must still be valid!
-  await new Promise((r) => setTimeout(r, 140));
+  // Past the original expiry (240ms), before the renewed expiry (380ms).
+  now += 140;
   const afterOriginalTtl = await requestHttp({
     host: '127.0.0.1', port, path: '/api/settings',
     headers: { Host: '127.0.0.1:' + port, Origin: origin, Cookie: cookie },
