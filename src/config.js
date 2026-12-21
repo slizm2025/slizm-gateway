@@ -149,6 +149,7 @@ export function loadConfig(opts = {}) {
       priceMultipliers: normalizeMultipliers(p.priceMultipliers, `${p.name}.priceMultipliers`),
       connectTimeoutMs: integer(p.connectTimeoutMs, 30000, `${p.name}.connectTimeoutMs`, 2147483647),
       requestTimeoutMs: integer(p.requestTimeoutMs, 600000, `${p.name}.requestTimeoutMs`, 2147483647),
+      responsesIdleTimeoutMs: integer(p.responsesIdleTimeoutMs, 0, `${p.name}.responsesIdleTimeoutMs`, 2147483647, 0),
       codexVersion: p.codexVersion ?? env('CODEX_VERSION', '0.155.0-alpha.16.4'),
       codexOriginator: p.codexOriginator ?? 'Codex Desktop',
       codexBetaFeatures: p.codexBetaFeatures ?? 'remote_compaction_v2',

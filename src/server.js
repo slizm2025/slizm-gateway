@@ -267,7 +267,11 @@ function requestContext(res, timeoutMs) {
   if (res.destroyed) client.abort();
   const timer = setTimeout(() => deadline.abort(new DOMException('上游请求超时', 'TimeoutError')), timeoutMs);
   timer.unref();
-  return { client, signal: AbortSignal.any([client.signal, deadline.signal]), dispose() { clearTimeout(timer); res.off('close', onClose); } };
+  return {
+    client, signal: AbortSignal.any([client.signal, deadline.signal]),
+    expireIdle() { deadline.abort(new DOMException('上游 SSE 空闲超时', 'TimeoutError')); },
+    dispose() { clearTimeout(timer); res.off('close', onClose); },
+  };
 }
 /** 扫描透传的 Anthropic SSE：记 usage，并记下流里的 error 事件、是否正常收尾（message_stop） */
 function createSseMonitor(onUsage) {
@@ -431,7 +435,7 @@ function isGeminiNativePath(pathname) {
     || Boolean(parseGeminiNativeModelGetRoute(pathname));
 }
 
-async function relayBody(body, res, signal, onChunk, shouldStop, awaitingTrailer) {
+async function relayBody(body, res, signal, onChunk, shouldStop, awaitingTrailer, idle) {
   if (!body) throw new Error('上游缺少响应体');
   const reader = body.getReader();
   let trailerTimer;
@@ -442,8 +446,15 @@ async function relayBody(body, res, signal, onChunk, shouldStop, awaitingTrailer
     while (true) {
       signal.throwIfAborted();
       if (res.destroyed) throw new DOMException('客户端已断开', 'AbortError');
-      const { done, value } = await reader.read();
+      // Only time upstream reads, never downstream drain or terminal cleanup.
+      const timer = idle?.ms && !idle.terminal()
+        ? setTimeout(idle.expire, idle.ms) : undefined;
+      let next;
+      try { next = await reader.read(); } finally { clearTimeout(timer); }
+      signal.throwIfAborted();
+      const { done, value } = next;
       if (done) break;
+      if (!value.byteLength) continue;
       bytes += value.byteLength;
       const writable = res.write(value);
       try { onChunk?.(value); } catch { /* 统计出错不能影响转发 */ }
@@ -713,6 +724,8 @@ async function handleResponses(req, res, body, requestId, rawBody, action, searc
   let headersMs;
   let attempts = 0;
   let firstChunkMs;
+  let bytes = 0;
+  let lastChunkAt;
   const finish = ({ status, mark = '←', label = String(status), usageStatus = status, reported, error, extra }) => {
     const item = finishUsage(usage, { status: usageStatus, usage: reported, error });
     const parts = [label, fmtMs(Date.now() - t0)];
@@ -754,21 +767,25 @@ async function handleResponses(req, res, body, requestId, rawBody, action, searc
       ctx.signal.throwIfAborted();
       const contentType = (upstream.headers.get('content-type') ?? '').toLowerCase();
       const monitor = createResponsesMonitor(contentType, (u) => recordStreamUsage(usage, u));
+      const idle = upstream.ok && contentType.toLowerCase().includes('text/event-stream')
+        ? { ms: provider.responsesIdleTimeoutMs, expire: ctx.expireIdle, terminal: () => monitor.terminal }
+        : undefined;
       const errorSample = upstream.ok ? undefined : createBodySample(64 * 1024);
       const responseHeaders = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
       if (contentType.includes('event-stream')) responseHeaders['x-accel-buffering'] = 'no';
       res.writeHead(upstream.status, responseHeaders);
-      let bytes = 0;
+      lastChunkAt = performance.now();
       let terminalSent = false;
       try {
         if (upstream.body) {
           await relayBody(upstream.body, res, ctx.signal, (chunk) => {
             if (chunk.byteLength) firstChunkMs ??= Date.now() - t0;
             bytes += chunk.byteLength;
+            lastChunkAt = performance.now();
             monitor.push(chunk);
             errorSample?.push(chunk);
             if (monitor.terminal && !res.destroyed) terminalSent = true;
-          }, () => monitor.done, () => monitor.terminal);
+          }, () => monitor.done, () => monitor.terminal, idle);
         } else res.end();
       } catch (e) {
         // Codex 读到 response.completed 就关连接，不等上游收尾（sub2api 实测晚 30~40ms 结束流）；
@@ -852,8 +869,11 @@ async function handleResponses(req, res, body, requestId, rawBody, action, searc
       finish({ status: 200, reported: message.usage });
     }
   } catch (e) {
-    if (ctx.client.signal.aborted) {
-      finish({ status: 499, mark: '⊘', error: '客户端断开' });
+    const extra = directResponses && lastChunkAt != null
+      ? `${bytes} B · ${bytes ? '距上块' : '未收首块'} ${fmtMs(Math.round(performance.now() - lastChunkAt))}`
+      : undefined;
+    if (ctx.client.signal.aborted && ctx.signal.reason === ctx.client.signal.reason) {
+      finish({ status: 499, mark: '⊘', error: '客户端断开', extra });
       return;
     }
     const code = networkErrorCode(e);
@@ -861,7 +881,7 @@ async function handleResponses(req, res, body, requestId, rawBody, action, searc
     const failure = deadlineExpired ? ctx.signal.reason : e;
     const failureMessage = formatErrorMessage(failure);
     const timeout = deadlineExpired || e.name === 'TimeoutError' || e.name === 'AbortError' || ['GATEWAY_CONNECT_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code);
-    finish({ status: timeout ? 504 : 502, mark: '✗', label: timeout ? '504 上游超时' : '502 网关转发失败', error: `${failure.name}: ${failureMessage}` });
+    finish({ status: timeout ? 504 : 502, mark: '✗', label: timeout ? '504 上游超时' : '502 网关转发失败', error: `${failure.name}: ${failureMessage}`, extra });
     errorResponse(res, timeout ? 504 : 502, `${timeout ? '上游超时' : '网关转发失败'} (${provider.name}): ${failureMessage}`, timeout ? 'timeout_error' : 'api_error', { 'x-should-retry': 'false' });
   } finally {
     await acquired?.res.body?.cancel().catch(() => {});

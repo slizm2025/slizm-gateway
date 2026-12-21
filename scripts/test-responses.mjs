@@ -337,6 +337,13 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
         setTimeout(() => res.end(), 500);
         return;
       }
+      if (body.metadata?.pulse_fixture) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(': start\n\n');
+        const pulse = setInterval(() => res.write(': ping\n\n'), 100);
+        res.on('close', () => clearInterval(pulse));
+        return setTimeout(() => res.end(responseSse), 650);
+      }
       if (body.metadata?.cancel_fixture) {
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-upstream-response': 'direct-cancel' });
         res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_cancel"}}\n\n');
@@ -374,7 +381,7 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
   const config = join(dir, 'providers.json');
   await writeFile(config, JSON.stringify({
     clientToken: CLIENT_TOKEN,
-    providers: [{ name: 'openai', apiType: 'openai', baseUrl: baseUrl + '/v1', apiKey: OPENAI_KEY, models: {}, maxConcurrency: 1 }],
+    providers: [{ name: 'openai', apiType: 'openai', baseUrl: baseUrl + '/v1', apiKey: OPENAI_KEY, models: {}, maxConcurrency: 1, responsesIdleTimeoutMs: 400 }],
     routes: { 'codex-openai': { provider: 'openai', model: 'gpt-6-sol' }, 'gpt-6-sol': 'openai', 'codex-gemini': { provider: 'openai', model: 'gemini-test' } },
   }));
   const gateway = spawn(process.execPath, ['src/server.js'], {
@@ -506,7 +513,18 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
   await cancelReader.read();
   cancel.abort();
   await cancelReader.read().catch(() => {});
-  assert.match(await waitForLog(() => logs, logStart, /⊘ responses codex-openai/), /客户端断开/);
+  assert.match(await waitForLog(() => logs, logStart, /⊘ responses codex-openai/), /[1-9]\d* B · 距上块 .*客户端断开/);
+
+  logStart = logs.length;
+  const beforeIdle = seen.length;
+  const stalled = await send({ model: 'codex-openai', stream: true, metadata: { cancel_fixture: true } }, AbortSignal.timeout(3000));
+  assert.equal(stalled.status, 200);
+  await assert.rejects(stalled.text());
+  assert.match(await waitForLog(() => logs, logStart, /✗ responses codex-openai/), /504 上游超时.*[1-9]\d* B · 距上块 .*上游 SSE 空闲超时/);
+  assert.equal(seen.length, beforeIdle + 1);
+
+  const pulsed = await send({ model: 'codex-openai', stream: true, metadata: { pulse_fixture: true } }, AbortSignal.timeout(3000));
+  assert.match(await pulsed.text(), /response\.completed/);
 
   // Codex 读到 response.completed 就断开，不等上游收尾：应记为正常完成
   logStart = logs.length;
@@ -755,6 +773,7 @@ test('Responses keeps short retries and defaults to long-advice passthrough; cap
         res.write(created + progress + event.slice(0, 40));
         return setImmediate(() => res.end(event.slice(40)));
       }
+      case 'idle-after-probe': return res.write(created + delta);
       case 'late': return res.end(created + delta + failure(advised));
       case 'usage': return res.end(created + billable);
       case 'top-level-usage': return res.end(created + cpaFailure(cpaAdvised, { usage }));
@@ -781,7 +800,7 @@ test('Responses keeps short retries and defaults to long-advice passthrough; cap
   await writeFile(config, JSON.stringify({
     clientToken: CLIENT_TOKEN,
     providers: [
-      { ...provider, name: 'default', responsesOverloadRetry: true, maxAttempts: 2 },
+      { ...provider, name: 'default', responsesOverloadRetry: true, maxAttempts: 2, responsesIdleTimeoutMs: 400 },
       { ...capacityProvider, name: 'capacity', maxConcurrency: 6 },
       { ...capacityProvider, name: 'capacity-secondary' },
       { ...provider, name: 'capacity-flag-only', responsesCapacityProbeRetry: true, maxAttempts: 2 },
@@ -828,6 +847,12 @@ test('Responses keeps short retries and defaults to long-advice passthrough; cap
     const delay = times[1] - times[0];
     assert.ok(delay >= 1450 && delay < 2800, `${input}: expected ~1.5-2s retry, got ${delay.toFixed(0)}ms`);
   };
+  await t.test('idle timeout cancels the replay reader without retrying', async () => {
+    const start = logs.length;
+    await assert.rejects(send('idle-after-probe'));
+    await waitForLog(() => logs, start, /504 上游超时.*上游 SSE 空闲超时/);
+    assert.equal(attempts.get('idle-after-probe').length, 1);
+  });
   assert.equal(await send('success'), completed);
   assert.equal(attempts.get('success').length, 2);
   assert.ok(attempts.get('success')[1] - attempts.get('success')[0] >= 360);
