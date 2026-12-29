@@ -71,7 +71,7 @@ node scripts/gw.js status   # 查看 PID、transport 和源码更新提示
 - 默认不复用跨请求 socket；HTTPS 代理通过 CONNECT 隧道转发。发送后断连、502/504 和响应超时不盲目重放，以降低重复计费风险。
 - 每个 provider 可配置 `connectTimeoutMs`（默认30000），仅限制TCP/CONNECT/TLS建连；连接就绪后停止计时，不误切正常生成。`requestTimeoutMs`（默认600000）限制排队、重试和响应消费的总时长。`maxConcurrency` 必须为1..1000整数，`maxAttempts` 必须为1..20整数。
 - `responsesIdleTimeoutMs`（默认 `0`，关闭）只限制成功直通 Responses SSE 在转发阶段等待首块或下一块的时间，不含排队、响应头、前置探测和等待客户端排空的时间。可在 `providers.json` 对单个 provider 试用 `240000`。任何非空块（包括心跳）都会重置计时，仍需保留总时限。响应头已发出时，超时会断流并在网关记为 504，不重放已开始的流。异常日志的字节数和距上块时间按网关转发点统计，不代表客户端已收到或模型有输出。
-- 保留429/503/529的有限重试；尊重 `Retry-After` 及 `x-should-retry:false`。503不从协议层保证未计费，特殊上游可设 `maxAttempts:1`。
+- 429/503/529 仅有限重试，尊重 `Retry-After` 及 `x-should-retry: false`。若错误响应为 SSE，或重试前检查的 JSON 已含用量、生成结果，网关不重发并提示客户端不要重试。检查错误正文时断流也不重发。普通 503 并不能保证未计费；需完全禁用网关重试的上游可设 `maxAttempts: 1`。
 - `/health` 含运行实例PID、启动时间和传输版本，但只代表本地进程可用。源码修改后应在请求完成后重启；管理器拒绝停止无法核验身份的旧版进程，旧实例需核对命令行后手动迁移。
 - 流式错误不再产生成功 `message_stop`；为正确拼接分片工具名称，OpenAI工具块在完整收到后输出，普通文本保持增量输出。
 - 生产TLS校验始终开启，`allowInsecureTls:true` 现在报配置错误而非被静默忽略。可信自签CA应通过 `NODE_EXTRA_CA_CERTS` 配置。

@@ -498,7 +498,7 @@ export async function buildOverview({
   const filtered = allHistory.filter((item) => {
     const t = Date.parse(item.time);
     if (range.since > 0 && t < range.since) return false;
-    if (t >= range.end) return false;
+    if (t > range.until) return false;
     if (provider && item.provider !== provider) return false;
     return true;
   });
@@ -560,7 +560,8 @@ export async function buildOverview({
 
   const trend = calculateTrend(filtered, range.since, range.until, { step, pricing });
   const recent = filtered.slice(-100).reverse().map((item) => ({ ...item, outputTokensPerSec: outputTokensPerSecond(item) }));
-  const trafficEnd = Math.min(range.end, Date.now());
+  // Ledger ranges include the final millisecond; calculateTraffic uses [since, until).
+  const trafficEnd = Math.min(range.until, Date.now()) + 1;
   const trafficStart = range.since > 0 ? range.since : (filtered.length ? Date.parse(filtered[0].time) : trafficEnd);
   const traffic = ledgerEnabled ? calculateTraffic(filtered, { since: trafficStart, until: Math.max(trafficStart, trafficEnd) }) : null;
 

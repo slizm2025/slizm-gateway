@@ -91,6 +91,50 @@ test('explicit upstream retry refusal prevents replay', async () => {
   assert.equal(hits, 1);
 });
 
+test('retryable HTTP statuses with reported work are returned once, unchanged except for replay protection', async () => {
+  for (const [status, payload] of [
+    [429, { usage: { input_tokens: 10 } }],
+    [503, { response: { output: [{ type: 'message' }] } }],
+    [529, { content: [{ type: 'text', text: 'partial' }] }],
+    [503, { choices: [{ message: { content: 'partial' } }] }],
+    [503, { usageMetadata: { promptTokenCount: 1 } }],
+    [503, 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'],
+  ]) {
+    const provider = { name: 'reported-work', maxAttempts: 2 };
+    const stream = typeof payload === 'string';
+    const wire = stream ? payload : JSON.stringify(payload);
+    let hits = 0;
+    const result = await withUpstream(provider, async () => {
+      hits++;
+      return new Response(wire, { status, headers: { 'retry-after': '0', 'x-should-retry': 'true',
+        'content-type': stream ? 'text/event-stream' : 'application/json' } });
+    });
+    try {
+      assert.equal(hits, 1);
+      assert.equal(result.res.status, status);
+      assert.equal(result.res.headers.get('x-should-retry'), 'false');
+      assert.equal(result.res.headers.get('retry-after'), '0');
+      assert.equal(await result.res.text(), wire);
+    } finally { result.release(); }
+    assert.equal(gateStats()[provider.name].active, 0);
+  }
+});
+
+test('a broken 503 body must not trigger another POST or leak the gate', async () => {
+  const provider = { name: 'broken-refusal', maxConcurrency: 1, maxAttempts: 2 };
+  let hits = 0;
+  await assert.rejects(withUpstream(provider, async () => {
+    hits++;
+    const body = new ReadableStream({
+      start(controller) { controller.enqueue(Buffer.from('{"error":')); },
+      pull(controller) { controller.error(new Error('body interrupted')); },
+    });
+    return new Response(body, { status: 503, headers: { 'retry-after': '0' } });
+  }), error => error.beforeSend === false && error.upstreamPhase === 'response-body' && error.cause.message === 'body interrupted');
+  assert.equal(hits, 1);
+  assert.equal(gateStats()[provider.name].active, 0);
+});
+
 test('incomplete final SSE frame is not a successful completion', async () => {
   const out = await readStream(`data: ${chunk({ content: 'partial' }, 'stop')}`);
   assert.ok(out.includes('event: error'));

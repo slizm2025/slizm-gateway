@@ -13,14 +13,15 @@ test('switchboard retains exact routes, protocols, per-agent metrics and only in
     routes: new Map([['original', { provider: 'shared', model: 'alias' }]]), pricing: new Map(),
   };
   const route = { clientType: 'claude-code', route: 'original', model: 'real', provider: 'shared', inputProtocol: 'messages', upstreamProtocol: 'responses', adapter: 'messages-to-responses' };
+  const now = new Date(2026, 8, 28, 12);
+  t.mock.method(Date, 'now', () => now.getTime());
   const records = [
     { ...route, status: 200, usageSource: 'reported', inputTokens: 30, cacheReadTokens: 60, cacheWriteTokens: 10 },
     { ...route, status: 502 }, { ...route, status: 499 },
     { ...route, route: 'second-alias', status: 200 },
     { ...route, clientType: 'codex', inputProtocol: 'responses', adapter: 'direct', status: 200 },
     { clientType: 'deepseek-harness', provider: 'shared', model: 'real', route: 'original', status: 200 },
-  ].map((item) => ({ time: new Date().toISOString(), ...item }));
-  const now = new Date();
+  ].map((item) => ({ time: now.toISOString(), ...item }));
   const ym = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
   await writeFile(join(dir, 'usage-' + ym + '.jsonl'), records.map((item) => JSON.stringify(item)).join('\n') + '\n');
   let inflight = [route, { ...route, clientType: 'codex', inputProtocol: 'responses', adapter: 'direct' }];
@@ -28,6 +29,11 @@ test('switchboard retains exact routes, protocols, per-agent metrics and only in
   const overview = await buildOverview({ cfg, ledgerDir: dir, period: 'all', getGateway });
   const row = overview.switchboard.find((item) => item.clientType === 'claude-code' && item.route === 'original');
   assert.equal(row.requests, 3);
+  assert.equal(overview.traffic.tokenConsumed, 100);
+  const earlier = await buildOverview({ cfg, ledgerDir: dir, period: 'custom', getGateway,
+    since: now.getTime() - 60_000, until: now.getTime() });
+  assert.equal(earlier.total.requests, 0);
+  assert.equal(earlier.traffic.tokenConsumed, 0);
   assert.equal(row.live, 1);
   assert.equal(row.successRate, 0.5);
   assert.equal(row.cacheHitRate, 0.6);

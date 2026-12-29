@@ -108,17 +108,23 @@ export function normalizeUsage(usage) {
   return Object.values(out).some((v) => v !== undefined) ? out : null;
 }
 
-/** 错误摘要压成一行并脱敏：HTML 错误页取 <title>，JSON 取 error.message，其余折叠空白 */
+// A failed response may echo the entire request. Only extract diagnostic fields.
+export function errorDetail(body) {
+  const error = body?.error ?? body?.response?.error ?? body;
+  return [error, error?.message, body?.message, error?.code, error?.type]
+    .find(value => typeof value === 'string' && value.trim()) ?? 'Upstream error';
+}
+
+/** 错误摘要压成一行并脱敏：HTML 错误页取 <title>，结构化错误只保留诊断字段。 */
 export function summarizeError(value, max = 200) {
   let text = String(value ?? '');
-  const title = /<title[^>]*>([^<]+)<\/title>/i.exec(text)?.[1];
-  if (title) text = title;
-  else if (/^\s*\{/.test(text)) {
-    try {
-      const body = JSON.parse(text);
-      const message = body?.error?.message ?? body?.message ?? body?.error;
-      if (typeof message === 'string') text = message;
-    } catch { /* 被截断或不是 JSON，按原文处理 */ }
+  if (/^\s*(?:\{|\[\s*\{)/.test(text)) {
+    try { text = errorDetail(JSON.parse(text)); }
+    catch { text = 'Incomplete upstream JSON error'; }
+  } else if (/^[ \t]*(?:event|data|id|retry):/m.test(text)) {
+    text = 'Upstream SSE error';
+  } else {
+    text = /<title[^>]*>([^<]+)<\/title>/i.exec(text)?.[1] ?? text;
   }
   return redact(text.replace(/\s+/g, ' ').trim()).slice(0, max);
 }

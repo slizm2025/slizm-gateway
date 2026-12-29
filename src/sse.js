@@ -4,6 +4,7 @@ const MAX_EVENT_CHARS = 4 * 1024 * 1024;
 export function createSseDecoder(onPayload) {
   const decoder = new TextDecoder();
   let pending = '';
+  let skipLf = false;
   let data = [];
   let size = 0;
   function line(text) {
@@ -19,22 +20,28 @@ export function createSseDecoder(onPayload) {
       data.push(value);
     }
   }
-  function drain(final = false) {
+  // Scan only newly decoded text. A large data line may span thousands of reads.
+  function drain(text) {
+    if (!text) return;
+    const breaks = /\r\n|[\r\n]/g;
+    let start = skipLf && text[0] === '\n' ? 1 : 0;
+    breaks.lastIndex = start;
+    // CR terminates a line immediately; a following LF belongs to the same break.
+    skipLf = text.endsWith('\r');
     let match;
-    while ((match = /[\r\n]/.exec(pending))) {
-      const i = match.index;
-      if (!final && pending[i] === '\r' && i === pending.length - 1) break;
-      const text = pending.slice(0, i);
-      pending = pending.slice(i + (pending[i] === '\r' && pending[i + 1] === '\n' ? 2 : 1));
-      const payload = line(text);
+    while ((match = breaks.exec(text))) {
+      const payload = line(pending + text.slice(start, match.index));
+      pending = '';
+      start = breaks.lastIndex;
       if (payload !== undefined) onPayload(payload);
     }
+    pending += text.slice(start);
     if (pending.length + size > MAX_EVENT_CHARS) throw new Error('上游 SSE 事件超过 4MiB 上限');
   }
   return {
-    push(chunk) { pending += decoder.decode(chunk, { stream: true }); drain(); },
+    push(chunk) { drain(decoder.decode(chunk, { stream: true })); },
     end() {
-      pending += decoder.decode(); drain(true);
+      drain(decoder.decode());
       if (data.length || pending.startsWith('data:')) throw new Error('上游 SSE 事件未以空行结束');
     },
   };

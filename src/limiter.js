@@ -338,17 +338,29 @@ async function runAttempts(provider, attemptFn, opts, reservation) {
       continue;
     }
 
-    if (!canRetry || !isRetryableStatus(res.status)) return keepSlot(gate, res);
+    if (!isRetryableStatus(res.status)) return keepSlot(gate, res);
+    // An HTTP error can still carry a live generation stream. Don't buffer or replay it.
+    if (res.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+      return keepSlot(gate, withoutReplay(new Response(res.body, res)));
+    }
+    if (!canRetry) return keepSlot(gate, res);
     beginRetryWindow();
     const wait = retryDelayMs(res, attempt);
     const reason = `HTTP ${res.status}`;
     // Decide before consuming the body so the original response can be relayed intact.
     if (inlineWaitMs + wait > MAX_INLINE_WAIT_MS || outOfTime(wait)) return giveUp(res, attempt, reason, wait);
 
-    let body = '';
+    let body;
     try {
       body = await (res.body ? probeErrorBody(res.body) : res.text());
-    } catch { /* Keep the status and headers if reading the body failed. */ }
+    } catch (error) {
+      // A truncated refusal is not proof that the upstream did no work.
+      gate.release();
+      signal?.throwIfAborted();
+      throw Object.assign(new Error('上游错误响应体读取失败', { cause: error }), {
+        beforeSend: false, upstreamPhase: 'response-body',
+      });
+    }
     if (body instanceof ReadableStream) {
       if (signal?.aborted) {
         gate.release();
@@ -360,9 +372,15 @@ async function runAttempts(provider, attemptFn, opts, reservation) {
     gate.release();
     signal?.throwIfAborted();
     const bodyText = body.toString();
+    let refusal;
+    try { refusal = JSON.parse(bodyText); } catch { /* Plain-text refusals are common. */ }
+    if (reportsWork(refusal) || reportsWork(refusal?.response)) {
+      return { res: withoutReplay(replayErrorResponse(res, body)), release() {} };
+    }
     const why = `${reason} ${summarizeError(bodyText, 160)}`.trimEnd();
     const fallback = () => ({ res: replayErrorResponse(res, body), release() {} });
-    if (opts.retryWindowMs !== undefined && res.status === 503 && isAuthUnavailable(bodyText)) {
+    const error = refusal?.error ?? refusal;
+    if (opts.retryWindowMs !== undefined && res.status === 503 && (error?.type === 'auth_unavailable' || error?.code === 'auth_unavailable')) {
       if (capacityKey !== undefined) gate.capacityCooldown(capacityKey, httpAdvice ?? MAX_INLINE_WAIT_MS);
       onWaitGiveUp(attempt, why, wait);
       return fallback();
@@ -386,12 +404,14 @@ function keepSlot(gate, res) {
   } };
 }
 
-function isAuthUnavailable(text) {
-  try {
-    const value = JSON.parse(text);
-    const error = value?.error ?? value;
-    return error?.type === 'auth_unavailable' || error?.code === 'auth_unavailable';
-  } catch { return false; }
+function withoutReplay(res) {
+  res.headers.set('x-should-retry', 'false');
+  return res;
+}
+
+function reportsWork(value) {
+  return value?.usage != null || value?.usageMetadata != null || value?.output_text?.length > 0
+    || ['output', 'choices', 'content', 'candidates'].some(key => Array.isArray(value?.[key]) && value[key].length > 0);
 }
 
 async function probeErrorBody(body) {

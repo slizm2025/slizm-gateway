@@ -278,6 +278,15 @@ test('记账：合并流式 usage、区分取消与失败、写入账本', async
   assert.ok(summarizeError('key sk-abcdefghijklmnopqrst leaked').includes('[已隐藏]'));
 });
 
+test('structured error summaries never fall back to echoed request or output bytes', () => {
+  const input = 'private-fixture';
+  assert.equal(summarizeError(JSON.stringify({ input, response: { error: { message: 'busy' } } })), 'busy');
+  for (const text of [JSON.stringify({ input, output: [{ text: input }] }), '{"input":"private-fixture',
+    'event: response.created\ndata: {"input":"private-fixture"}\n\n', '{"input":"<title>private-fixture</title>"}']) {
+    assert.doesNotMatch(summarizeError(text), /private-fixture/);
+  }
+});
+
 test('报表：时间范围、跨月账本、分组汇总与中文列宽', async (t) => {
   const now = new Date(2026, 8, 25, 10, 0, 0);
   const today = parsePeriod('today', now);

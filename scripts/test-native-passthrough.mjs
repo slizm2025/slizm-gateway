@@ -67,6 +67,7 @@ test('native forwarding preserves content and availability exceptions', async (t
       return res.end(sseFailedBody);
     }
     if (body.case === 'error' || body.case === 'unsafe') {
+      if (body.case === 'unsafe') res.setHeader('x-should-retry', 'true');
       res.writeHead(body.case === 'unsafe' ? 502 : 400, { 'content-type': 'application/json', 'x-upstream-detail': 'preserve', 'request-id': 'upstream-error' });
       return res.end(errorBody);
     }
@@ -172,6 +173,14 @@ test('native forwarding preserves content and availability exceptions', async (t
     const response = await send('/v1/messages', JSON.stringify({ model: 'alias', case: 'sse', stream: true, messages: [{ role: 'user', content: 'hi' }] }));
     assert.equal(await response.text(), sseBody);
     assert.equal(response.headers.get('x-upstream-detail'), 'stream');
+  });
+  await t.test('native Responses prevents replay of an ambiguous 502 without changing the body', async () => {
+    const before = seen.length;
+    const response = await send('/v1/responses', JSON.stringify({ model: 'codex', case: 'unsafe', input: 'test' }), codexHeaders);
+    assert.equal(response.status, 502);
+    assert.equal(await response.text(), errorBody);
+    assert.equal(seen.length, before + 1);
+    assert.equal(response.headers.get('x-should-retry'), 'false');
   });
   await t.test('Codex preserves raw body and identity while allowing auxiliary headers', async () => {
     const raw = '{ "instructions":"' + identity + '","model":"codex", "big":9007199254740993,"input":"hello", "reasoning":{"effort":"high"},"previous_response_id":"original" }';

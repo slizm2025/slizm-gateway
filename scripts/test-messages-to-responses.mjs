@@ -191,6 +191,18 @@ test('parseCompletion accumulates segment usage and keeps reported fields on a p
   assert.equal(partial.usage.completion_tokens, 3);
 });
 
+test('buffered and streaming Responses merge both usage locations and prefer nested zero', async () => {
+  const events = [{ type: 'response.completed', usage: { input_tokens: 12, output_tokens: 4 },
+    response: { status: 'completed', output: [], usage: { output_tokens: 0 } } }];
+  const buffered = await parseCompletion(sse(events));
+  const stream = await readStream(toChatStream(sse(events).body));
+  const terminal = JSON.parse(stream.slice('data: '.length));
+  for (const { usage } of [buffered, terminal]) {
+    assert.equal(usage.input_tokens, 12);
+    assert.equal(usage.output_tokens, 0);
+  }
+});
+
 test('toChatStream emits early usage as its own accounting frame and terminal usage merged, zero preserved', async () => {
   const output = await readStream(toChatStream(sse([
     { type: 'response.in_progress', response: { usage: { input_tokens: 30, input_tokens_details: { cached_tokens: 0 } } } },

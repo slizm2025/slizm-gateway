@@ -121,6 +121,26 @@ test('shared SSE decoder handles split CRLF, multibyte text and multiple data li
   decoder.end();
   assert.deepEqual(payloads.map(JSON.parse), [{ value: '\u4e2d\u6587' }]);
 });
+test('CR-only SSE terminal events dispatch immediately even if the socket stays open', () => {
+  const payloads = [];
+  const decoder = createSseDecoder(p => payloads.push(p));
+  decoder.push(Buffer.from('data: first\r\r'));
+  assert.deepEqual(payloads, ['first']);
+  decoder.push(Buffer.from('\ndata: second\r'));
+  decoder.push(Buffer.from('\ndata: third\n\n'));
+  decoder.end();
+  assert.deepEqual(payloads, ['first', 'second\nthird']);
+});
+test('fragmented SSE lines preserve text and enforce the pending event limit', () => {
+  const payloads = [];
+  const decoder = createSseDecoder(p => payloads.push(p));
+  const part = Buffer.alloc(4096, 97);
+  decoder.push(Buffer.from('data: '));
+  for (let i = 0; i < 128; i++) decoder.push(part);
+  decoder.push(Buffer.from('\n\ndata: '));
+  assert.deepEqual(payloads, ['a'.repeat(512 * 1024)]);
+  assert.throws(() => { for (let i = 0; i < 1024; i++) decoder.push(part); }, /4MiB/);
+});
 test('valid usage before an oversized event in the same chunk is retained', async () => {
   const samples = [];
   const raw = 'data: {"choices":[{"index":0,"delta":{"content":"ok"}}],"usage":{"prompt_tokens":8}}\n\ndata: ' + 'x'.repeat(4 * 1024 * 1024 + 1);

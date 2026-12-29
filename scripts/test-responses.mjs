@@ -330,6 +330,10 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-upstream-response': 'direct-sse-failure' });
         return res.end('event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_failed_sse","status":"failed","error":{"code":"server_error","message":"original stream failure"}}}\n\n');
       }
+      if (body.metadata?.failure_without_detail) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        return res.end('data: {"type":"response.failed","response":{"status":"failed","input":"private-fixture"}}\n\n');
+      }
       if (body.metadata?.linger_fixture) {
         // 与 sub2api 相同：发完 response.completed 后过一会儿才结束流
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-upstream-response': 'direct-linger' });
@@ -645,6 +649,17 @@ test('Codex OpenAI /v1/responses uses lossless direct passthrough', async (t) =>
     const usage = await fetch(base + '/v1/usage', { headers: { authorization: 'Bearer ' + CLIENT_TOKEN } }).then((r) => r.json());
     assert.equal(usage.recent.at(-1).status, 502);
     assert.equal(usage.recent.at(-1).outputTokensPerSec, null);
+  });
+
+  await t.test('a failure without error detail never logs the echoed request', async () => {
+    const start = logs.length;
+    const result = await send({ ...streamBody, metadata: { failure_without_detail: true } });
+    assert.match(await result.text(), /private-fixture/);
+    const line = await waitForLog(() => logs, start, /✗ responses codex-openai/);
+    assert.doesNotMatch(line, /private-fixture/);
+    const usage = await fetch(base + '/v1/usage', { headers: { authorization: 'Bearer ' + CLIENT_TOKEN } }).then(r => r.json());
+    assert.equal(usage.recent.at(-1).status, 502);
+    assert.doesNotMatch(usage.recent.at(-1).error, /private-fixture/);
   });
 
   await t.test('a transport reset after the terminal event does not break a completed response', async () => {
@@ -1071,7 +1086,7 @@ test('native Codex Responses merges usage reported before a partial terminal eve
       res.write('event: response.created\ndata: ' + JSON.stringify({ type: 'response.created', response: { id: 'resp_seg' } }) + '\n\n');
       res.write('event: response.in_progress\ndata: ' + JSON.stringify({ type: 'response.in_progress', response: { id: 'resp_seg', usage: { input_tokens: 100 } } }) + '\n\n');
       res.write('event: response.output_text.delta\ndata: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'seg' }) + '\n\n');
-      res.write('event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed', response: { id: 'resp_seg', status: 'completed', usage: { input_tokens_details: { cached_tokens: 80 } } } }) + '\n\n');
+      res.write('event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed', usage: { output_tokens: 7 }, response: { id: 'resp_seg', status: 'completed', usage: { input_tokens_details: { cached_tokens: 80 } } } }) + '\n\n');
       return res.end();
     }).catch((error) => { res.writeHead(500); res.end(JSON.stringify({ error: error.message })); });
   });
@@ -1110,6 +1125,7 @@ test('native Codex Responses merges usage reported before a partial terminal eve
   assert.ok(row, '账本应记录该请求');
   assert.equal(row.inputTokens, 20);
   assert.equal(row.cacheReadTokens, 80);
+  assert.equal(row.outputTokens, 7);
   assert.equal(row.upstreamProtocol, 'responses');
   assert.equal(seen.at(-1).body.model, 'gpt-6-sol');
 });

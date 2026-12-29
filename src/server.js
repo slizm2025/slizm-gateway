@@ -23,7 +23,7 @@ import { replaceResponseModel } from './providers/response-body.js';
 import { createSseDecoder } from './sse.js';
 import { isResponsesErrorEvent, probeResponsesOverload, RESPONSES_PROBE_WINDOW_MS, RESPONSES_RETRY_WINDOW_MS } from './responses-overload.js';
 import { createRuntimePricing, publishPricingControl } from './runtime-pricing.js';
-import { beginUsage, finishUsage, recordStreamUsage, estimateInputTokens, usageStats, summarizeError } from './usage.js';
+import { beginUsage, finishUsage, recordStreamUsage, estimateInputTokens, usageStats, summarizeError, errorDetail } from './usage.js';
 
 const configPath = resolve(env('GATEWAY_CONFIG', join(ROOT, 'providers.json')));
 const initialContent = readFileSync(configPath, 'utf8');
@@ -77,6 +77,13 @@ function json(res, status, obj, headers = {}) {
 }
 function errorResponse(res, status, message, type = 'api_error', headers) {
   json(res, status, { type: 'error', error: { type, message: redact(String(message)) } }, headers);
+}
+function relayHeaders(upstream) {
+  const headers = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
+  if (upstream.headers.get('x-should-retry') === 'false' || (upstream.status >= 500 && !isRetryableStatus(upstream.status))) {
+    headers['x-should-retry'] = 'false';
+  }
+  return headers;
 }
 const GEMINI_STATUS_BY_HTTP = {
   400: 'INVALID_ARGUMENT',
@@ -306,13 +313,13 @@ function createResponsesMonitor(contentType, onUsage) {
   let upstreamUsage = {};
   const inspect = (payload) => {
     const response = payload.response ?? payload;
-    if (response.usage) {
-      upstreamUsage = openai.mergeOpenAIUsage(upstreamUsage, response.usage);
+    const fragment = openai.responsesUsageFragment(payload);
+    if (fragment) {
+      upstreamUsage = openai.mergeOpenAIUsage(upstreamUsage, fragment);
       onUsage(openai.anthropicUsageFromOpenAI(upstreamUsage));
     }
     if (isResponsesErrorEvent(payload) || response.status === 'failed') {
-      const error = payload.error ?? response.error ?? payload;
-      state.error = typeof error === 'string' ? error : JSON.stringify(error);
+      state.error = errorDetail(payload);
     }
   };
   const decoder = contentType.includes('event-stream') ? createSseDecoder((data) => {
@@ -576,9 +583,7 @@ async function handleMessages(req, res, body, requestId, rawBody) {
     const upstream = acquired.res;
     if (!upstream.ok) {
       const sample = createBodySample(64 * 1024);
-      const headers = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
-      // Preserve the existing protection against replay after uncertain delivery.
-      if (!isRetryableStatus(upstream.status) && upstream.status >= 500) headers['x-should-retry'] = 'false';
+      const headers = relayHeaders(upstream);
       if (provider.apiType !== 'anthropic') {
         const text = redact(await readResponseText(upstream, 4 * 1024 * 1024));
         headers['content-length'] = String(Buffer.byteLength(text));
@@ -596,7 +601,7 @@ async function handleMessages(req, res, body, requestId, rawBody) {
     }
     const contentType = upstream.headers.get('content-type') ?? 'application/json';
     if (provider.apiType === 'anthropic') {
-      const responseHeaders = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
+      const responseHeaders = relayHeaders(upstream);
       if (contentType.includes('event-stream')) responseHeaders['x-accel-buffering'] = 'no';
       res.writeHead(upstream.status, responseHeaders);
       if (contentType.includes('event-stream')) {
@@ -771,7 +776,7 @@ async function handleResponses(req, res, body, requestId, rawBody, action, searc
         ? { ms: provider.responsesIdleTimeoutMs, expire: ctx.expireIdle, terminal: () => monitor.terminal }
         : undefined;
       const errorSample = upstream.ok ? undefined : createBodySample(64 * 1024);
-      const responseHeaders = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
+      const responseHeaders = relayHeaders(upstream);
       if (contentType.includes('event-stream')) responseHeaders['x-accel-buffering'] = 'no';
       res.writeHead(upstream.status, responseHeaders);
       lastChunkAt = performance.now();
@@ -801,15 +806,14 @@ async function handleResponses(req, res, body, requestId, rawBody, action, searc
         mark: failed ? '✗' : '←',
         label: !upstream.ok ? `上游 ${upstream.status}` : monitor.error ? `${upstream.status} Responses failure` : String(upstream.status),
         usageStatus: upstream.ok && monitor.error ? 502 : upstream.status,
-        error: !upstream.ok ? errorSample.text() || monitor.error : monitor.error ?? undefined,
+        error: monitor.error ?? errorSample?.text(),
         extra: fmtBytes(bytes),
       });
       return;
     }
     if (!upstream.ok) {
       const text = redact(await readResponseText(upstream, 4 * 1024 * 1024));
-      const headers = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
-      if (upstream.headers.get('x-should-retry') === 'false' || (!isRetryableStatus(upstream.status) && upstream.status >= 500)) headers['x-should-retry'] = 'false';
+      const headers = relayHeaders(upstream);
       headers['content-length'] = String(Buffer.byteLength(text));
       res.writeHead(upstream.status, headers);
       res.end(text);
@@ -958,10 +962,7 @@ async function handleGeminiNative(req, res, { model: requestedModel, action }, q
     headersMs = Date.now() - t0;
     const upstream = acquired.res;
     const contentType = upstream.headers.get('content-type') ?? 'application/json';
-    const responseHeaders = forwardEndToEndHeaders(upstream.headers, { stripProxyHeaders: false });
-    if (!upstream.ok && !isRetryableStatus(upstream.status) && upstream.status >= 500) {
-      responseHeaders['x-should-retry'] = 'false';
-    }
+    const responseHeaders = relayHeaders(upstream);
     if (contentType.includes('event-stream')) responseHeaders['x-accel-buffering'] = 'no';
     res.writeHead(upstream.status, responseHeaders);
 

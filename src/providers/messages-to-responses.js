@@ -1,7 +1,7 @@
 // Responses transport for Messages clients; reuse the Chat -> Messages output
 // adapter to retain tool validation, cancellation and usage accounting.
 import { upstreamFetch, readResponseText } from '../upstream-fetch.js';
-import { buildOpenAIHeaders, parseToolInput, mergeOpenAIUsage, NON_ANTHROPIC_IMAGE_PLACEHOLDER } from './openai.js';
+import { buildOpenAIHeaders, parseToolInput, mergeOpenAIUsage, responsesUsageFragment, NON_ANTHROPIC_IMAGE_PLACEHOLDER } from './openai.js';
 import { ssePayloads } from '../sse.js';
 
 function text(content) {
@@ -157,7 +157,7 @@ export async function parseCompletion(response) {
     const event = JSON.parse(payload);
     if (event.type === 'error' || event.type === 'response.failed') throw new Error('Responses upstream failed');
     // 非终止分段可能已经带了 usage（部分中转提前上报），先逐字段累积。
-    const fragment = event.response?.usage ?? event.usage;
+    const fragment = responsesUsageFragment(event);
     if (fragment) usage = mergeOpenAIUsage(usage, fragment);
     if (event.type === 'response.completed' || event.type === 'response.incomplete') {
       const completion = responseToCompletion(event.response);
@@ -188,7 +188,7 @@ export function toChatStream(body) {
       if (event.type === 'error' || event.type === 'response.failed') throw new Error('Responses upstream failed');
       const terminal = event.type === 'response.completed' || event.type === 'response.incomplete';
       // 逐字段累积每个分段的 usage；终止事件缺/部分 usage 时也能保留先到的字段。
-      const fragment = event.response?.usage ?? event.usage;
+      const fragment = responsesUsageFragment(event);
       if (fragment) {
         usage = mergeOpenAIUsage(usage, fragment);
         // 终止事件之前的分段 usage 以空 choices 帧下发，供记账消费；终止帧再带合并后的完整 usage。

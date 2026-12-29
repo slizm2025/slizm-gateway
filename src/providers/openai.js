@@ -299,6 +299,12 @@ export function anthropicUsageFromOpenAI(usage) {
 // 多段 usage 里需要逐字段浅合并的 details 对象，避免后到的分段整体覆盖丢掉先到的缓存字段。
 const USAGE_DETAIL_KEYS = ['input_tokens_details', 'prompt_tokens_details', 'output_tokens_details', 'completion_tokens_details'];
 
+// Compatible relays can split one event's counters across both levels.
+export function responsesUsageFragment(event) {
+  const nested = event.response?.usage;
+  return nested && event.usage ? mergeOpenAIUsage(event.usage, nested) : nested ?? event.usage;
+}
+
 /** 合并同一响应的多段 OpenAI usage：只覆盖非 null/undefined 字段（显式 0 也覆盖），details 逐字段合并。 */
 export function mergeOpenAIUsage(prev, next) {
   const merged = { ...(prev ?? {}) };
